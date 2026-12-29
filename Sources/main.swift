@@ -199,6 +199,209 @@ func runStat() -> Int32 {
     return 0
 }
 
+// MARK: - 诊断：检查项与命令行输出
+
+enum CheckLevel: String {
+    case ok = "✓"
+    case warn = "!"
+    case fail = "✗"
+    var color: NSColor {
+        switch self {
+        case .ok: return .systemGreen
+        case .warn: return .systemOrange
+        case .fail: return .systemRed
+        }
+    }
+}
+
+struct Check {
+    var title: String
+    var detail: String
+    var level: CheckLevel
+}
+
+func displayPid() -> Int? {
+    guard let txt = try? String(contentsOfFile: PidFile, encoding: .utf8),
+          let pid = Int(txt.trimmingCharacters(in: .whitespacesAndNewlines)),
+          processAlive(pid), procPath(pid)?.hasSuffix("AgentNotch") == true else { return nil }
+    return pid
+}
+
+func memoryMB(_ pid: Int) -> Double? {
+    var info = rusage_info_v2()
+    let ok = withUnsafeMutablePointer(to: &info) {
+        $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid_t(pid), RUSAGE_INFO_V2, $0) == 0 }
+    }
+    return ok ? Double(info.ri_phys_footprint) / 1048576 : nil
+}
+
+func hookBinary(in command: String) -> String? {
+    let parts = command.components(separatedBy: "'")
+    return parts.count >= 2 ? parts[1] : nil
+}
+
+/// 某个工具的配置里，AgentNotch 的 hook 组数、命令和位置
+func hookStats(_ tool: String) -> (exists: Bool, valid: Bool, commands: [String], positions: [(String, Int)]) {
+    let path = hookConfigPath(tool)
+    guard FileManager.default.fileExists(atPath: path) else { return (false, true, [], []) }
+    guard let obj = loadJSON(path), let root = obj as? [String: Any],
+          let hooks = root["hooks"] as? [String: Any] else { return (true, false, [], []) }
+    var commands: [String] = [], positions: [(String, Int)] = []
+    for (ev, v) in hooks {
+        guard let groups = v as? [[String: Any]] else { continue }
+        for (i, g) in groups.enumerated() where isOurs(g) {
+            positions.append((ev, i))
+            for h in (g["hooks"] as? [[String: Any]]) ?? [] { commands.append((h["command"] as? String) ?? "") }
+        }
+    }
+    return (true, true, commands, positions)
+}
+
+/// Codex 的信任记录按「hooks.json 路径:事件:第几组:第几个」存，且必须由用户在 /hooks 里确认
+/// 注：桌面版默认启用 hook，config.toml 里有没有 features.codex_hooks 不作为判断依据
+func codexTrustState(_ positions: [(String, Int)]) -> (trusted: Int, total: Int) {
+    let path = Home + "/.codex/config.toml"
+    guard let raw = try? String(contentsOfFile: path, encoding: .utf8) else { return (0, positions.count) }
+    var keys: [String] = []
+    for line in raw.components(separatedBy: "\n") where line.hasPrefix("[hooks.state.\"") {
+        let parts = line.components(separatedBy: "\"")
+        if parts.count >= 2 { keys.append(parts[1]) }
+    }
+    var n = 0
+    for (ev, i) in positions {
+        let suffix = ":\(snakeCase(ev)):\(i):0"
+        if keys.contains(where: { $0.hasSuffix(suffix) && $0.contains(".codex/hooks.json") }) { n += 1 }
+    }
+    return (n, positions.count)
+}
+
+func sessionFiles() -> [String] {
+    let files = (try? FileManager.default.contentsOfDirectory(atPath: SessionsDir)) ?? []
+    return files.filter { $0.hasSuffix(".json") }.map { SessionsDir + "/" + $0 }
+}
+
+func collectChecks() -> [Check] {
+    var out: [Check] = []
+    let fm = FileManager.default
+
+    // 1. 系统与刘海
+    let v = ProcessInfo.processInfo.operatingSystemVersion
+    let notched = NSScreen.screens.filter { $0.safeAreaInsets.top > 0 }
+    if let sc = notched.first {
+        let left = sc.auxiliaryTopLeftArea ?? .zero, right = sc.auxiliaryTopRightArea ?? .zero
+        let w = right.minX > left.maxX ? right.minX - left.maxX : 0
+        out.append(Check(title: "刘海与屏幕",
+                         detail: "macOS \(v.majorVersion).\(v.minorVersion).\(v.patchVersion) · 刘海 \(Int(w))×\(Int(sc.safeAreaInsets.top))pt · 屏幕 \(NSScreen.screens.count) 块",
+                         level: notched.count > 1 ? .warn : .ok))
+    } else {
+        out.append(Check(title: "刘海与屏幕",
+                         detail: "macOS \(v.majorVersion).\(v.minorVersion).\(v.patchVersion) · 未检测到带刘海的屏幕，面板会退回主屏",
+                         level: .fail))
+    }
+
+    // 2. 应用本身
+    let bundle = Bundle.main.bundlePath
+    let bundleOK = bundle.hasSuffix(".app")
+    out.append(Check(title: "应用",
+                     detail: bundleOK ? "v\(Version) · \(bundle)" : "v\(Version) · 当前是裸可执行文件，不是 .app（\(bundle)）",
+                     level: bundleOK ? .ok : .warn))
+
+    // 3. 显示进程
+    if let pid = displayPid() {
+        let mem = memoryMB(pid).map { String(format: "%.1f MB", $0) } ?? "未知"
+        out.append(Check(title: "显示程序", detail: "运行中 · PID \(pid) · 内存 \(mem)", level: .ok))
+    } else {
+        out.append(Check(title: "显示程序", detail: "未运行，下一个任务触发 hook 时会自动拉起", level: .warn))
+    }
+
+    // 4. Claude Code hook
+    let cs = hookStats("claude"), want = claudeHookSpecs.count
+    let cBad = cs.commands.compactMap { hookBinary(in: $0) }.filter { !fm.isExecutableFile(atPath: $0) }
+    if !cs.exists {
+        out.append(Check(title: "Claude Code hook", detail: "未注册（~/.claude/settings.json 不存在）", level: .warn))
+    } else if !cs.valid {
+        out.append(Check(title: "Claude Code hook", detail: "settings.json 不是有效的 JSON 对象", level: .fail))
+    } else if cs.positions.count < want || !cBad.isEmpty {
+        out.append(Check(title: "Claude Code hook",
+                         detail: "已注册 \(cs.positions.count)/\(want) 个" + (cBad.isEmpty ? "" : " · \(cBad.count) 条命令指向的程序不存在"),
+                         level: .fail))
+    } else {
+        out.append(Check(title: "Claude Code hook", detail: "已注册 \(want) 个事件，命令路径有效", level: .ok))
+    }
+
+    // 5. Codex hook
+    let xs = hookStats("codex"), xwant = codexHookSpecs.count
+    let xBad = xs.commands.compactMap { hookBinary(in: $0) }.filter { !fm.isExecutableFile(atPath: $0) }
+    if !xs.exists {
+        out.append(Check(title: "Codex hook", detail: "未注册（~/.codex/hooks.json 不存在）", level: .warn))
+    } else if !xs.valid {
+        out.append(Check(title: "Codex hook", detail: "hooks.json 不是有效的 JSON 对象", level: .fail))
+    } else if xs.positions.count < xwant || !xBad.isEmpty {
+        out.append(Check(title: "Codex hook",
+                         detail: "已注册 \(xs.positions.count)/\(xwant) 个" + (xBad.isEmpty ? "" : " · \(xBad.count) 条命令指向的程序不存在"),
+                         level: .fail))
+    } else {
+        out.append(Check(title: "Codex hook", detail: "已注册 \(xwant) 个事件，命令路径有效", level: .ok))
+    }
+
+    // 6. Codex 信任状态
+    let trust = codexTrustState(xs.positions)
+    if !xs.exists || xs.positions.isEmpty {
+        out.append(Check(title: "Codex 信任", detail: "hook 未注册，跳过", level: .warn))
+    } else if trust.trusted == trust.total {
+        out.append(Check(title: "Codex 信任", detail: "\(trust.trusted)/\(trust.total) 个已信任", level: .ok))
+    } else {
+        out.append(Check(title: "Codex 信任",
+                         detail: "\(trust.trusted)/\(trust.total) 个已信任；需在 Codex 里输入 /hooks 逐个确认，然后重启 Codex",
+                         level: .fail))
+    }
+
+    // 7. 状态目录与最近一次 hook
+    let files = sessionFiles()
+    var latest: Date?
+    for f in files {
+        if let d = (try? fm.attributesOfItem(atPath: f))?[.modificationDate] as? Date { latest = max(latest ?? d, d) }
+    }
+    let mins = latest.map { Int(Date().timeIntervalSince($0) / 60) }
+    out.append(Check(title: "状态与最近事件",
+                     detail: "\(files.count) 个会话状态 · " + (mins.map { "最近更新 \($0) 分钟前" } ?? "尚无状态文件（可能还没跑过任务）"),
+                     level: files.isEmpty || (mins ?? 999) > 60 ? .warn : .ok))
+    return out
+}
+
+func doctorText() -> String {
+    let checks = collectChecks()
+    var lines = ["AgentNotch \(Version) 诊断"]
+    for c in checks { lines.append("\(c.level.rawValue) \(c.title) — \(c.detail)") }
+    let bad = checks.filter { $0.level != .ok }
+    lines.append("")
+    var tips: [String] = []
+    if checks.contains(where: { $0.title == "Codex 信任" && $0.level == .fail }) {
+        tips.append("在 Codex 里输入 /hooks，信任带 AgentNotch 的条目，然后重启 Codex 或 ChatGPT 桌面版")
+    }
+    if checks.contains(where: { $0.title == "Claude Code hook" && $0.level != .ok })
+        || checks.contains(where: { $0.title == "Codex hook" && $0.level != .ok }) {
+        tips.append("运行 AgentNotch install 重新注册 hook")
+    }
+    if checks.contains(where: { $0.title == "刘海与屏幕" && $0.level == .fail }) {
+        tips.append("当前屏幕没有刘海，本程序需要带刘海的 MacBook")
+    }
+    if bad.isEmpty {
+        lines.append("全部正常。让 Claude Code 或 Codex 跑一个任务，看刘海是否出现状态。")
+    } else if !tips.isEmpty {
+        lines.append("建议：")
+        for t in tips { lines.append("  · \(t)") }
+    } else {
+        lines.append("没有需要修复的配置项；显示程序会在下一个任务触发 hook 时自动启动。")
+    }
+    return lines.joined(separator: "\n")
+}
+
+func runDoctorCLI() -> Int32 {
+    print(doctorText())
+    return collectChecks().contains(where: { $0.level == .fail }) ? 1 : 0
+}
+
 // MARK: - 刘海视图
 
 struct Chip { var tool: String; var state: String; var count: Int }
@@ -239,7 +442,9 @@ final class IslandView: NSView {
     var onSelect: ((Session) -> Void)?
     var onResize: (() -> Void)?
     var onExit: (() -> Void)?
+    var onDoctor: (() -> Void)?
     var rowFrames: [Int: CGRect] = [:]
+    var actionFrame: CGRect?
     let pulse = CAShapeLayer()
     private var tracking: NSTrackingArea?
     let doneShow: Double = 15
@@ -319,7 +524,8 @@ final class IslandView: NSView {
 
     /// 鼠标悬浮时面板的尺寸（与当前是否悬浮无关）
     var expandedSize: (CGFloat, CGFloat) {
-        (max(naturalWidth, 460), notchH + 16 + CGFloat(rows.count) * 24)
+        let listH = CGFloat(max(rows.count, 1)) * 24
+        return (max(naturalWidth, 460), notchH + 16 + listH + 28)
     }
 
     /// 面板需要的宽高；没有要显示的内容时就是刘海自身的尺寸
@@ -340,6 +546,7 @@ final class IslandView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
+        if let r = actionFrame, r.contains(p) { onDoctor?(); return }
         for (i, r) in rowFrames where r.contains(p) {
             let rows = self.rows
             if i < rows.count { onSelect?(rows[i]) }
@@ -365,6 +572,7 @@ final class IslandView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         rowFrames.removeAll()
+        actionFrame = nil
         let sum = summary
         if sum.names.isEmpty && !hover { setPulse(nil); return }
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -402,15 +610,15 @@ final class IslandView: NSView {
         // 悬浮时向下展开：每个会话一行，同样是左名称、右状态
         guard hover else { return }
         var y = notchH + 8
+        let now = Date().timeIntervalSince1970
         if rows.isEmpty {
             // 没有任务时悬浮，给一句提示而不是空白
             let emptyA = measure("暂无运行中的任务", color: gray, weight: .regular)
             emptyA.draw(at: CGPoint(x: 14, y: y + 4))
-            return
-        }
-        let mouse = convert(window?.mouseLocationOutsideOfEventStream ?? .zero, from: nil)
-        let now = Date().timeIntervalSince1970
-        for (i, s) in rows.enumerated() {
+            y += 24
+        } else {
+            let mouse = convert(window?.mouseLocationOutsideOfEventStream ?? .zero, from: nil)
+            for (i, s) in rows.enumerated() {
             let rect = CGRect(x: 10, y: y, width: w - 20, height: 22)
             rowFrames[i] = rect
             if rect.contains(mouse) {
@@ -444,7 +652,18 @@ final class IslandView: NSView {
                 measure(detail, color: gray, weight: .regular).draw(at: CGPoint(x: detailStart, y: ty))
             }
             y += 24
+            }
         }
+
+        // 底部固定的「诊断与设置」入口
+        let action = CGRect(x: 10, y: y + 4, width: w - 20, height: 22)
+        actionFrame = action
+        NSColor.white.withAlphaComponent(0.07).setFill()
+        NSBezierPath(roundedRect: action, xRadius: 6, yRadius: 6).fill()
+        let actionA = measure("诊断与设置…", color: gray, weight: .regular)
+        actionA.draw(at: CGPoint(x: action.minX + 10, y: action.minY + 3))
+        let chevA = measure("›", color: gray, weight: .regular)
+        chevA.draw(at: CGPoint(x: action.maxX - 14, y: action.minY + 3))
     }
 }
 
@@ -472,6 +691,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         view.onSelect = { [weak self] s in self?.activate(s) }
         view.onResize = { [weak self] in self?.layout(animate: true) }
         view.onExit = { [weak self] in self?.mouseLeft() }
+        view.onDoctor = { DoctorWindowController.shared.show() }
 
         panel = IslandPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isFloatingPanel = true
@@ -594,7 +814,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             staleTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self] _ in self?.reload() }
         }
         exitTimer?.invalidate()
-        if list.isEmpty && view.hover == false {
+        if list.isEmpty && view.hover == false && DoctorWindowController.shared.window?.isVisible != true {
             exitTimer = Timer.scheduledTimer(withTimeInterval: 600, repeats: false) { [weak self] _ in
                 self?.view.sessions.isEmpty == true ? NSApp.terminate(nil) : ()
             }
@@ -895,9 +1115,179 @@ func runHelp() -> Int32 {
       AgentNotch status                     列出当前会话状态
       AgentNotch stat                       显示显示程序的内存与 CPU 占用
       AgentNotch reset                       清空所有会话状态
+      AgentNotch doctor                      输出诊断报告（检查 hook、信任状态、刘海几何）
+      AgentNotch doctor --ui                 打开诊断窗口，可查看结果并点按钮修复
       AgentNotch screens                    输出屏幕与刘海尺寸（排查用）
     """)
     return 0
+}
+
+// MARK: - 诊断窗口（GUI 页面，与 doctor 命令共用同一套检查逻辑）
+
+private var doctorStandalone = false
+
+final class DoctorRowView: NSView {
+    override var isFlipped: Bool { true }
+    init(check: Check, width: CGFloat) {
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: 44))
+        let mark = NSTextField(labelWithString: check.level.rawValue)
+        mark.textColor = check.level.color
+        mark.font = .systemFont(ofSize: 13, weight: .bold)
+        mark.frame = NSRect(x: 8, y: 5, width: 18, height: 18)
+        let title = NSTextField(labelWithString: check.title)
+        title.font = .systemFont(ofSize: 12, weight: .semibold)
+        title.textColor = .labelColor
+        title.frame = NSRect(x: 30, y: 4, width: width - 40, height: 18)
+        let detail = NSTextField(labelWithString: check.detail)
+        detail.font = .systemFont(ofSize: 11)
+        detail.textColor = .secondaryLabelColor
+        detail.lineBreakMode = .byTruncatingTail
+        detail.toolTip = check.detail
+        detail.frame = NSRect(x: 30, y: 22, width: width - 40, height: 18)
+        addSubview(mark); addSubview(title); addSubview(detail)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+}
+
+final class DoctorListView: NSView {
+    override var isFlipped: Bool { true }
+    func refresh(_ checks: [Check], width: CGFloat) {
+        subviews.forEach { $0.removeFromSuperview() }
+        frame = NSRect(x: 0, y: 0, width: width, height: max(44, CGFloat(checks.count) * 44))
+        for (i, c) in checks.enumerated() {
+            let row = DoctorRowView(check: c, width: width)
+            row.frame.origin.y = CGFloat(i) * 44
+            addSubview(row)
+        }
+    }
+}
+
+final class DoctorWindowController: NSObject, NSWindowDelegate {
+    static let shared = DoctorWindowController()
+    var window: NSWindow?
+    private var header: NSTextField!
+    private var scroll: NSScrollView!
+    private var list = DoctorListView()
+    private var restoreAccessory = false
+
+    func show() {
+        if let w = window, w.isVisible {
+            w.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            refresh()
+            return
+        }
+        let W: CGFloat = 660, H: CGFloat = 560
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: W, height: H),
+                         styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        w.title = "AgentNotch 诊断"
+        w.isReleasedWhenClosed = false
+        w.delegate = self
+        w.center()
+        let content = w.contentView!
+
+        header = NSTextField(labelWithString: "")
+        header.font = .systemFont(ofSize: 13, weight: .semibold)
+        header.frame = NSRect(x: 18, y: H - 44, width: W - 36, height: 20)
+        header.autoresizingMask = [.width, .minYMargin]
+        let hint = NSTextField(labelWithString: "检查 hook 注册、Codex 信任、刘海几何与显示程序状态；异常时可用下方按钮处理")
+        hint.font = .systemFont(ofSize: 11)
+        hint.textColor = .secondaryLabelColor
+        hint.frame = NSRect(x: 18, y: H - 66, width: W - 36, height: 16)
+        hint.autoresizingMask = [.width, .minYMargin]
+
+        scroll = NSScrollView(frame: NSRect(x: 18, y: 100, width: W - 36, height: H - 176))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .noBorder
+        scroll.drawsBackground = false
+        scroll.autoresizingMask = [.width, .height]
+        scroll.documentView = list
+        content.addSubview(header); content.addSubview(hint); content.addSubview(scroll)
+
+        let rows: [[(String, Selector)]] = [
+            [("刷新", #selector(refreshAction)), ("重新注册 hook", #selector(reinstall)),
+             ("清空状态", #selector(clearState)), ("重启显示程序", #selector(restartDisplay))],
+            [("打开状态目录", #selector(openStateDir)), ("复制诊断报告", #selector(copyReport)),
+             ("复制 /hooks 指引", #selector(copyGuide))]
+        ]
+        for (r, row) in rows.enumerated() {
+            let bw = (W - 36 - CGFloat(row.count - 1) * 8) / CGFloat(row.count)
+            for (i, item) in row.enumerated() {
+                let b = NSButton(title: item.0, target: self, action: item.1)
+                b.bezelStyle = .rounded
+                b.font = .systemFont(ofSize: 11)
+                b.frame = NSRect(x: 18 + CGFloat(i) * (bw + 8), y: 52 - CGFloat(r) * 34, width: bw, height: 28)
+                b.autoresizingMask = [.width, .minYMargin]
+                content.addSubview(b)
+            }
+        }
+        window = w
+        refresh()
+        if NSApp.activationPolicy() == .accessory {
+            restoreAccessory = true
+            NSApp.setActivationPolicy(.regular)
+        }
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func refresh() {
+        let checks = collectChecks()
+        let ok = checks.filter { $0.level == .ok }.count
+        let warn = checks.filter { $0.level == .warn }.count
+        let fail = checks.filter { $0.level == .fail }.count
+        header.stringValue = "\(ok) 项正常 · \(warn) 项提醒 · \(fail) 项异常"
+        header.textColor = fail > 0 ? .systemRed : (warn > 0 ? .systemOrange : .systemGreen)
+        list.refresh(checks, width: scroll.contentSize.width)
+    }
+
+    @objc func refreshAction() { refresh() }
+
+    @objc func reinstall() {
+        for tool in ["claude", "codex"] {
+            _ = installHooks(tool: tool, specs: tool == "claude" ? claudeHookSpecs : codexHookSpecs)
+        }
+        refresh()
+    }
+
+    @objc func clearState() {
+        for f in sessionFiles() { try? FileManager.default.removeItem(atPath: f) }
+        refresh()
+    }
+
+    @objc func restartDisplay() {
+        if let pid = displayPid() { kill(pid_t(pid), SIGTERM) }
+        try? FileManager.default.removeItem(atPath: PidFile)
+        ensureAppRunning()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in self?.refresh() }
+    }
+
+    @objc func openStateDir() {
+        try? FileManager.default.createDirectory(atPath: StateDir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(URL(fileURLWithPath: StateDir))
+    }
+
+    @objc func copyReport() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(doctorText(), forType: .string)
+    }
+
+    @objc func copyGuide() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("在 Codex 里输入 /hooks，把带 AgentNotch 的条目设为信任，然后重启 Codex 或 ChatGPT 桌面版。", forType: .string)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if doctorStandalone { NSApp.terminate(nil) }
+        else if restoreAccessory { NSApp.setActivationPolicy(.accessory); restoreAccessory = false }
+    }
+}
+
+func runDoctorUI() -> Never {
+    doctorStandalone = true
+    DoctorWindowController.shared.show()
+    NSApplication.shared.run()
+    exit(0)
 }
 
 // MARK: - 入口
@@ -923,6 +1313,9 @@ if args.count >= 2 {
         print("已清空")
         exit(0)
     case "status": exit(runStatus())
+    case "doctor":
+        if args.contains("--ui") { runDoctorUI() }
+        exit(runDoctorCLI())
     case "screens": exit(runScreens())
     case "stat": exit(runStat())
     default:
