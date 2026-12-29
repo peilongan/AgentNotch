@@ -1,0 +1,930 @@
+import AppKit
+import CoreServices
+import Foundation
+
+// MARK: - 共享常量
+
+let Home = FileManager.default.homeDirectoryForCurrentUser.path
+let StateDir = Home + "/.local/state/agentnotch"
+let SessionsDir = StateDir + "/sessions"
+let PidFile = StateDir + "/app.pid"
+
+struct Session: Codable {
+    var tool: String      // claude | codex
+    var session: String
+    var state: String     // running | waiting | ask | done
+    var project: String
+    var cwd: String
+    var pid: Int          // agent 进程，用于判断会话是否还活着
+    var since: Double      // 本轮开始时间
+    var t: Double          // 最后更新时间
+    var detail: String
+    var error: Bool
+}
+
+func sanitize(_ s: String) -> String {
+    let ok = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+    return String(String(s.unicodeScalars.filter { ok.contains($0) }.map(Character.init)).prefix(80))
+}
+
+func sessionFile(_ id: String) -> String { SessionsDir + "/" + sanitize(id) + ".json" }
+
+func readSession(_ path: String) -> Session? {
+    guard let data = FileManager.default.contents(atPath: path) else { return nil }
+    return try? JSONDecoder().decode(Session.self, from: data)
+}
+
+func writeSession(_ s: Session, to path: String) {
+    let fm = FileManager.default
+    try? fm.createDirectory(atPath: SessionsDir, withIntermediateDirectories: true)
+    guard let data = try? JSONEncoder().encode(s) else { return }
+    let tmp = path + ".tmp-\(getpid())"
+    if (try? data.write(to: URL(fileURLWithPath: tmp))) != nil { rename(tmp, path) }
+}
+
+func processAlive(_ pid: Int) -> Bool { pid > 1 && kill(pid_t(pid), 0) == 0 }
+
+func procPath(_ pid: Int) -> String? {
+    var buf = [CChar](repeating: 0, count: 4096)
+    let n = buf.withUnsafeMutableBufferPointer { proc_pidpath(pid_t(pid), $0.baseAddress, UInt32($0.count)) }
+    return n > 0 ? String(cString: buf) : nil
+}
+
+func parentPid(_ pid: Int) -> Int {
+    var info = proc_bsdinfo()
+    let n = withUnsafeMutableBytes(of: &info) {
+        proc_pidinfo(pid_t(pid), PROC_PIDTBSDINFO, 0, $0.baseAddress, Int32(MemoryLayout<proc_bsdinfo>.size))
+    }
+    return n == Int32(MemoryLayout<proc_bsdinfo>.size) ? Int(info.pbi_ppid) : 0
+}
+
+let shellNames: Set<String> = ["sh", "bash", "zsh", "dash", "fish", "-bash", "-zsh", "-sh"]
+
+/// hook 由 agent 通过 shell 启动，跳过 shell 找到真正的 agent 进程
+func agentPid() -> Int {
+    var pid = Int(getppid())
+    for _ in 0..<6 {
+        if let path = procPath(pid) {
+            let name = (path as NSString).lastPathComponent
+            if !shellNames.contains(name) { return pid }
+        }
+        let p = parentPid(pid)
+        if p <= 1 { break }
+        pid = p
+    }
+    return Int(getppid())
+}
+
+// MARK: - hook 模式：读取 stdin 的 hook JSON，写入状态文件
+
+func ensureAppRunning() {
+    if let txt = try? String(contentsOfFile: PidFile, encoding: .utf8),
+       let pid = Int(txt.trimmingCharacters(in: .whitespacesAndNewlines)),
+       processAlive(pid), procPath(pid)?.hasSuffix("AgentNotch") == true { return }
+    guard Bundle.main.bundlePath.hasSuffix(".app") else { return }
+    let args: [String] = ["/usr/bin/open", "-g", Bundle.main.bundlePath]
+    var cargs: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
+    defer { cargs.forEach { free($0) } }
+    var attr: posix_spawnattr_t?
+    posix_spawnattr_init(&attr)
+    posix_spawnattr_setpgroup(&attr, 0)
+    posix_spawnp(nil, "/usr/bin/open", &attr, nil, &cargs, nil)
+    posix_spawnattr_destroy(&attr)
+}
+
+func oneLine(_ s: String, _ max: Int) -> String {
+    let joined = s.split(whereSeparator: { $0 == "\n" || $0 == "\r" }).map { $0.trimmingCharacters(in: .whitespaces) }
+        .filter { !$0.isEmpty }.joined(separator: " ")
+    return String(joined.prefix(max))
+}
+
+func runHook(tool: String) -> Int32 {
+    let data = FileHandle.standardInput.readDataToEndOfFile()
+    guard !data.isEmpty,
+          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return 0 }
+    let event = (obj["hook_event_name"] as? String) ?? (obj["event_name"] as? String) ?? (obj["event"] as? String) ?? ""
+    var session = ""
+    for key in ["session_id", "thread_id", "thread-id", "conversation_id"] {
+        if let v = obj[key] as? String, !v.isEmpty { session = v; break }
+    }
+    if session.isEmpty { session = "pid-\(Int(getppid()))" }
+    let path = sessionFile(session)
+    let now = Date().timeIntervalSince1970
+    let cwd = obj["cwd"] as? String ?? FileManager.default.currentDirectoryPath
+    let existing = readSession(path)
+    var state = ""
+    var detail = ""
+    var isError = false
+
+    switch event {
+    case "SessionEnd":
+        try? FileManager.default.removeItem(atPath: path)
+        return 0
+    case "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "ElicitationResult", "SubagentStart":
+        state = "running"
+        let input = obj["tool_input"] as? [String: Any]
+        if event.hasPrefix("PostToolUse"), let name = obj["tool_name"] as? String {
+            detail = oneLine((input?["description"] as? String) ?? (input?["command"] as? String) ?? name, 80)
+        }
+    case "PermissionRequest", "Elicitation":
+        state = "waiting"
+        let input = obj["tool_input"] as? [String: Any]
+        let name = obj["tool_name"] as? String ?? "操作"
+        let brief = (input?["description"] as? String) ?? (input?["command"] as? String) ?? (obj["message"] as? String) ?? ""
+        detail = oneLine(brief.isEmpty ? name : "\(name): \(brief)", 90)
+    case "Notification":
+        let type = (obj["notification_type"] as? String) ?? (obj["type"] as? String) ?? ""
+        let message = obj["message"] as? String ?? ""
+        let low = message.lowercased()
+        if type == "idle_prompt" || (type.isEmpty && !low.contains("permission") && !low.contains("input")) { return 0 }
+        state = "waiting"
+        detail = oneLine(message, 90)
+    case "Stop", "StopFailure", "Interrupt":
+        isError = event == "StopFailure"
+        let last = ((obj["last_assistant_message"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        state = "done"
+        detail = isError ? "这一轮因错误中断" : oneLine(last, 90)
+    default:
+        return 0
+    }
+
+    let active = ["running", "waiting", "ask"]
+    let since = (existing.map { active.contains($0.state) && state != "done" } ?? false) ? existing!.since : now
+    let s = Session(tool: tool, session: session, state: state, project: (cwd as NSString).lastPathComponent,
+                    cwd: cwd, pid: agentPid(), since: since, t: now, detail: detail, error: isError)
+    writeSession(s, to: path)
+    ensureAppRunning()
+    return 0
+}
+
+// MARK: - 辅助命令
+
+func runStatus() -> Int32 {
+    let files = (try? FileManager.default.contentsOfDirectory(atPath: SessionsDir)) ?? []
+    if files.isEmpty { print("没有会话状态") }
+    for f in files.sorted() where f.hasSuffix(".json") {
+        if let s = readSession(SessionsDir + "/" + f) {
+            let age = Int(Date().timeIntervalSince1970 - s.t)
+            print("\(s.tool)\t\(s.state)\t\(s.project)\tpid=\(s.pid) alive=\(processAlive(s.pid))\t\(age)s前\t\(s.detail.prefix(50))")
+        }
+    }
+    return 0
+}
+
+func runScreens() -> Int32 {
+    for sc in NSScreen.screens {
+        print("frame=\(sc.frame) insetTop=\(sc.safeAreaInsets.top) left=\(String(describing: sc.auxiliaryTopLeftArea)) right=\(String(describing: sc.auxiliaryTopRightArea)) name=\(sc.localizedName ?? "")")
+    }
+    return 0
+}
+
+/// 上报显示进程自己的内存占用，以及在 5 秒内的平均 CPU
+func runStat() -> Int32 {
+    guard let txt = try? String(contentsOfFile: PidFile, encoding: .utf8),
+          let pid = Int(txt.trimmingCharacters(in: .whitespacesAndNewlines)), processAlive(pid) else {
+        print("显示程序没有在运行")
+        return 1
+    }
+    func sample() -> (Double, Double) {
+        var info = rusage_info_v2()
+        withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { _ = proc_pid_rusage(pid_t(pid), RUSAGE_INFO_V2, $0) }
+        }
+        return (Double(info.ri_phys_footprint) / 1048576, Double(info.ri_user_time + info.ri_system_time) / 1e9)
+    }
+    let a = sample()
+    Thread.sleep(forTimeInterval: 5)
+    let b = sample()
+    print(String(format: "内存 %.1f MB，5 秒内 CPU 平均占用 %.2f%%", b.0, (b.1 - a.1) / 5 * 100))
+    return 0
+}
+
+// MARK: - 刘海视图
+
+struct Chip { var tool: String; var state: String; var count: Int }
+
+func rank(_ s: String) -> Int {
+    switch s { case "waiting": return 3; case "running": return 2; case "ask": return 1; default: return 0 }
+}
+
+func stateLabel(_ s: String) -> String {
+    switch s {
+    case "running": return "运行中"
+    case "waiting": return "等待授权"
+    case "ask": return "待回答"
+    default: return "已完成"
+    }
+}
+
+func stateColor(_ s: String) -> NSColor {
+    switch s {
+    case "running": return .systemBlue
+    case "waiting", "ask": return .systemOrange
+    case "done": return .systemGreen
+    default: return .systemGreen
+    }
+}
+
+func elapsed(_ seconds: Double) -> String {
+    let s = Int(seconds)
+    let h = s / 3600, m = (s % 3600) / 60, sec = s % 60
+    return h > 0 ? String(format: "%d:%02d:%02d", h, m, sec) : String(format: "%d:%02d", m, sec)
+}
+
+final class IslandView: NSView {
+    var sessions: [Session] = [] { didSet { needsDisplay = true } }
+    var hover = false { didSet { needsDisplay = true } }
+    var notchW: CGFloat = 200
+    var notchH: CGFloat = 32
+    var onSelect: ((Session) -> Void)?
+    var onResize: (() -> Void)?
+    var onExit: (() -> Void)?
+    var rowFrames: [Int: CGRect] = [:]
+    let pulse = CAShapeLayer()
+    private var tracking: NSTrackingArea?
+    let doneShow: Double = 15
+    let pad: CGFloat = 16
+    let dotGap: CGFloat = 16
+
+    override var isFlipped: Bool { true }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        pulse.fillColor = NSColor.systemBlue.cgColor
+        pulse.isHidden = true
+        let anim = CABasicAnimation(keyPath: "opacity")
+        anim.fromValue = 1.0
+        anim.toValue = 0.25
+        anim.duration = 0.9
+        anim.autoreverses = true
+        anim.repeatCount = .infinity
+        pulse.add(anim, forKey: "pulse")
+        layer?.addSublayer(pulse)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = tracking { removeTrackingArea(t) }
+        let t = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(t)
+        tracking = t
+    }
+
+    var shown: [Session] {
+        sessions.sorted { rank($0.state) != rank($1.state) ? rank($0.state) > rank($1.state) : $0.t > $1.t }
+    }
+
+    var rows: [Session] { Array(shown.prefix(8)) }
+
+    /// 需要显示在刘海两侧的会话：正在进行或等待中的，加上刚完成的
+    var current: [Session] {
+        let now = Date().timeIntervalSince1970
+        return shown.filter { rank($0.state) > 0 || now - $0.t < doneShow }
+    }
+
+    /// 左侧：软件名称（多个会话时带数量）；右侧：其中最需要关注的状态
+    var summary: (names: String, state: String) {
+        var order: [String] = []
+        var counts: [String: Int] = [:]
+        var worst = "done"
+        for s in current {
+            if counts[s.tool] == nil { order.append(s.tool) }
+            counts[s.tool, default: 0] += 1
+            if rank(s.state) > rank(worst) { worst = s.state }
+        }
+        let names = order.map { toolName($0) + ((counts[$0] ?? 0) > 1 ? " ×\(counts[$0]!)" : "") }.joined(separator: " · ")
+        return (names, worst)
+    }
+
+    func measure(_ s: String, color: NSColor = .white, weight: NSFont.Weight = .medium) -> NSAttributedString {
+        NSAttributedString(string: s, attributes: [.font: NSFont.systemFont(ofSize: 12, weight: weight), .foregroundColor: color])
+    }
+
+    var gray: NSColor { NSColor.white.withAlphaComponent(0.55) }
+
+    func toolName(_ tool: String) -> String {
+        switch tool { case "claude": return "Claude"; case "codex": return "Codex"; default: return tool }
+    }
+
+    /// 鼠标悬浮时面板的尺寸（与当前是否悬浮无关）
+    var expandedSize: (CGFloat, CGFloat) {
+        let sum = summary
+        let namesW = measure(sum.names).size().width
+        let stateW = measure(stateLabel(sum.state), color: stateColor(sum.state)).size().width
+        let width = pad + dotGap + namesW + notchW + stateW + pad
+        return (max(width, 460), notchH + 16 + CGFloat(rows.count) * 24)
+    }
+
+    /// 面板需要的宽高；没有要显示的内容时就是刘海自身的尺寸
+    var wantedSize: (CGFloat, CGFloat) {
+        let sum = summary
+        if sum.names.isEmpty && !hover { return (notchW, notchH) }
+        let (ew, eh) = expandedSize
+        return (hover ? ew : min(ew, 560), hover ? eh : notchH)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        if !hover { hover = true; onResize?() }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onExit?()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        for (i, r) in rowFrames where r.contains(p) {
+            let rows = self.rows
+            if i < rows.count { onSelect?(rows[i]) }
+            return
+        }
+    }
+
+    func setPulse(_ r: CGRect?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let r = r {
+            pulse.isHidden = false
+            pulse.path = CGPath(ellipseIn: CGRect(x: 0, y: 0, width: r.width, height: r.height), transform: nil)
+            pulse.frame = CGRect(x: r.minX, y: bounds.height - r.maxY, width: r.width, height: r.height)
+        } else {
+            pulse.isHidden = true
+        }
+        CATransaction.commit()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        rowFrames.removeAll()
+        let sum = summary
+        if sum.names.isEmpty && !hover { setPulse(nil); return }
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+
+        // 黑色底板：顶边贴屏幕顶部，只有下方两个圆角
+        let w = bounds.width, h = bounds.height, r: CGFloat = 12
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: 0, y: 0))
+        path.addLine(to: CGPoint(x: w, y: 0))
+        path.addLine(to: CGPoint(x: w, y: h - r))
+        path.addQuadCurve(to: CGPoint(x: w - r, y: h), control: CGPoint(x: w, y: h))
+        path.addLine(to: CGPoint(x: r, y: h))
+        path.addQuadCurve(to: CGPoint(x: 0, y: h - r), control: CGPoint(x: 0, y: h))
+        path.closeSubpath()
+        ctx.addPath(path)
+        ctx.setFillColor(NSColor.black.cgColor)
+        ctx.fillPath()
+
+        // 与刘海齐平的一行：左侧软件名称，右侧运行状态
+        var pulseRect: CGRect?
+        if !sum.names.isEmpty {
+            let cy = notchH / 2
+            let dotRect = CGRect(x: pad, y: cy - 4, width: 8, height: 8)
+            stateColor(sum.state).setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
+            if sum.state == "running" { pulseRect = dotRect }
+            let namesA = measure(sum.names)
+            namesA.draw(at: CGPoint(x: pad + dotGap, y: cy - namesA.size().height / 2))
+            let stateA = measure(stateLabel(sum.state), color: stateColor(sum.state))
+            stateA.draw(at: CGPoint(x: w - pad - stateA.size().width, y: cy - stateA.size().height / 2))
+        }
+        setPulse(pulseRect)
+
+        // 悬浮时向下展开：每个会话一行，同样是左名称、右状态
+        guard hover else { return }
+        var y = notchH + 8
+        if rows.isEmpty {
+            // 没有任务时悬浮，给一句提示而不是空白
+            let emptyA = measure("暂无运行中的任务", color: gray, weight: .regular)
+            emptyA.draw(at: CGPoint(x: 14, y: y + 4))
+            return
+        }
+        let mouse = convert(window?.mouseLocationOutsideOfEventStream ?? .zero, from: nil)
+        let now = Date().timeIntervalSince1970
+        for (i, s) in rows.enumerated() {
+            let rect = CGRect(x: 10, y: y, width: w - 20, height: 22)
+            rowFrames[i] = rect
+            if rect.contains(mouse) {
+                NSColor.white.withAlphaComponent(0.1).setFill()
+                NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6).fill()
+            }
+            let ty = y + 4
+
+            stateColor(s.state).setFill()
+            NSBezierPath(ovalIn: CGRect(x: rect.minX + 8, y: y + 8, width: 6, height: 6)).fill()
+            let nameA = measure(toolName(s.tool), weight: .regular)
+            nameA.draw(at: CGPoint(x: rect.minX + 22, y: ty))
+
+            let stateText = s.error ? "出错" : stateLabel(s.state)
+            let stateA = measure(stateText, color: s.error ? .systemRed : stateColor(s.state), weight: .regular)
+            var rightX = rect.maxX - stateA.size().width - 10
+            stateA.draw(at: CGPoint(x: rightX, y: ty))
+
+            let elapsedText = rank(s.state) > 0 ? elapsed(now - s.since) : "\(Int(now - s.t))秒前"
+            let elapsedA = measure(elapsedText, color: gray, weight: .regular)
+            rightX -= elapsedA.size().width + 10
+            elapsedA.draw(at: CGPoint(x: rightX, y: ty))
+
+            let detailStart = rect.minX + 22 + nameA.size().width + 12
+            let avail = rightX - 12 - detailStart
+            var detail = "\(s.project) · \(s.detail)"
+            while !detail.isEmpty && measure(detail, color: gray, weight: .regular).size().width > avail {
+                detail = String(detail.dropLast())
+            }
+            if !detail.isEmpty {
+                measure(detail, color: gray, weight: .regular).draw(at: CGPoint(x: detailStart, y: ty))
+            }
+            y += 24
+        }
+    }
+}
+
+// MARK: - 面板与应用
+
+final class IslandPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    var panel: IslandPanel!
+    var view: IslandView!
+    var stream: FSEventStreamRef?
+    var doneTimer: Timer?
+    var staleTimer: Timer?
+    var exitTimer: Timer?
+    var lastChange = Date()
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        try? FileManager.default.createDirectory(atPath: StateDir, withIntermediateDirectories: true)
+        try? "\(getpid())".write(toFile: PidFile, atomically: true, encoding: .utf8)
+
+        view = IslandView(frame: .zero)
+        view.onSelect = { [weak self] s in self?.activate(s) }
+        view.onResize = { [weak self] in self?.layout(animate: true) }
+        view.onExit = { [weak self] in self?.mouseLeft() }
+
+        panel = IslandPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isFloatingPanel = true
+        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 1)
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle, .transient]
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = false
+        panel.hidesOnDeactivate = false
+        panel.isMovable = false
+        panel.isMovableByWindowBackground = false
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.contentView = view
+        panel.alphaValue = 1
+        layout(animate: false)
+        panel.orderFrontRegardless()
+
+        startWatching()
+        reload()
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                                          object: nil, queue: .main) { [weak self] _ in
+            self?.layout(animate: false)
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        try? FileManager.default.removeItem(atPath: PidFile)
+    }
+
+    func startWatching() {
+        try? FileManager.default.createDirectory(atPath: SessionsDir, withIntermediateDirectories: true)
+        var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(), retain: nil, release: nil, copyDescription: nil)
+        let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagFileEvents)
+        stream = FSEventStreamCreate(kCFAllocatorDefault, { _, info, _, _, _, _ in
+            guard let info = info else { return }
+            let d = Unmanaged<AppDelegate>.fromOpaque(info).takeUnretainedValue()
+            DispatchQueue.main.async { d.reload() }
+        }, &context, [SessionsDir] as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.05, flags)
+        if let stream = stream { FSEventStreamSetDispatchQueue(stream, DispatchQueue.main); FSEventStreamStart(stream) }
+    }
+
+    func notchedScreen() -> NSScreen? {
+        NSScreen.screens.first { $0.safeAreaInsets.top > 0 }
+    }
+
+    func layout(animate: Bool) {
+        guard let screen = notchedScreen() ?? NSScreen.main else { return }
+        let f = screen.frame
+        let inset = screen.safeAreaInsets.top
+        let left = screen.auxiliaryTopLeftArea ?? .zero, right = screen.auxiliaryTopRightArea ?? .zero
+        let notchW: CGFloat = (right.minX > left.maxX) ? right.minX - left.maxX : 200
+        view.notchW = notchW
+        view.notchH = inset > 0 ? inset : 24
+        let (w, h) = view.wantedSize
+        let target = CGRect(x: f.midX - w / 2, y: f.maxY - h, width: w, height: h)
+        if animate {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.22
+                ctx.allowsImplicitAnimation = true
+                panel.animator().setFrame(target, display: true)
+            }
+        } else {
+            panel.setFrame(target, display: true)
+        }
+        view.needsDisplay = true
+    }
+
+    /// 鼠标悬浮时面板占据的区域
+    func hoverFrame() -> CGRect {
+        guard let screen = notchedScreen() ?? NSScreen.main else { return .zero }
+        let (w, h) = view.expandedSize
+        let f = screen.frame
+        return CGRect(x: f.midX - w / 2, y: f.maxY - h, width: w, height: h)
+    }
+
+    /// 面板尺寸变化时系统会补发一次「离开」事件，而鼠标其实还在面板上；
+    /// 所以收到离开事件先不收起，确认鼠标真的离开了展开后的区域再收。
+    func mouseLeft() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let self = self, self.view.hover else { return }
+            if self.hoverFrame().contains(NSEvent.mouseLocation) { return }
+            self.view.hover = false
+            self.layout(animate: true)
+        }
+    }
+
+    func reload() {
+        var list: [Session] = []
+        let now = Date().timeIntervalSince1970
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: SessionsDir)) ?? []
+        for f in files where f.hasSuffix(".json") {
+            let path = SessionsDir + "/" + f
+            guard let s = readSession(path) else { continue }
+            let active = rank(s.state) > 0
+            if processAlive(s.pid) == false {
+                // 进程没了：已完成的结果再显示一小会儿，其余直接清掉
+                if s.state == "done" && now - s.t < 15 { list.append(s) } else { try? FileManager.default.removeItem(atPath: path) }
+            } else if active || now - s.t < 7200 {
+                list.append(s)
+            } else {
+                try? FileManager.default.removeItem(atPath: path)
+            }
+        }
+        list.sort { $0.t > $1.t }
+        let changed = list.map { "\($0.session) \($0.state) \($0.t) \($0.detail)" } != view.sessions.map { "\($0.session) \($0.state) \($0.t) \($0.detail)" }
+        view.sessions = list
+        if changed {
+            lastChange = Date()
+            layout(animate: true)
+        } else if view.hover {
+            view.needsDisplay = true
+        }
+
+        doneTimer?.invalidate()
+        if let next = list.filter({ $0.state == "done" && $0.t + 15 > now }).map({ $0.t + 15 }).min() {
+            doneTimer = Timer.scheduledTimer(withTimeInterval: max(0.3, next - now), repeats: false) { [weak self] _ in self?.reload() }
+        }
+        staleTimer?.invalidate()
+        if list.contains(where: { rank($0.state) > 0 }) {
+            staleTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self] _ in self?.reload() }
+        }
+        exitTimer?.invalidate()
+        if list.isEmpty && view.hover == false {
+            exitTimer = Timer.scheduledTimer(withTimeInterval: 600, repeats: false) { [weak self] _ in
+                self?.view.sessions.isEmpty == true ? NSApp.terminate(nil) : ()
+            }
+        }
+    }
+
+    func activate(_ s: Session) {
+        var pid = s.pid
+        for _ in 0..<8 {
+            if let app = NSRunningApplication(processIdentifier: pid_t(pid)), app.bundleIdentifier != Bundle.main.bundleIdentifier {
+                app.activate(from: NSRunningApplication.current, options: [])
+                return
+            }
+            pid = parentPid(pid)
+            if pid <= 1 { return }
+        }
+    }
+}
+
+// MARK: - 安装与卸载：把 hook 写进 Claude Code / Codex 的配置
+
+/// 一个要注册的 hook：在哪个事件上触发、超时几秒
+struct HookSpec {
+    var event: String
+    var matcher: String? = nil
+    var timeout = 5
+}
+
+let claudeHookSpecs: [HookSpec] = [
+    .init(event: "UserPromptSubmit"),
+    .init(event: "PostToolUse"),
+    .init(event: "PostToolUseFailure"),
+    .init(event: "PermissionRequest"),
+    .init(event: "Stop"),
+    .init(event: "StopFailure"),
+    .init(event: "Interrupt"),
+    .init(event: "SessionEnd"),
+    .init(event: "Elicitation"),
+    .init(event: "ElicitationResult"),
+    .init(event: "Notification", matcher: "permission_prompt|agent_needs_input|elicitation_dialog"),
+]
+
+// Codex 会把 SessionEnd / Interrupt 的超时压缩到 3 秒，这里直接按 3 秒写，避免出现提示
+let codexHookSpecs: [HookSpec] = [
+    .init(event: "UserPromptSubmit"),
+    .init(event: "PostToolUse"),
+    .init(event: "PermissionRequest"),
+    .init(event: "Stop"),
+    .init(event: "Interrupt", timeout: 3),
+    .init(event: "SessionEnd", timeout: 3),
+]
+
+let Version = "0.1.0"
+
+func hookConfigPath(_ tool: String) -> String {
+    tool == "claude" ? Home + "/.claude/settings.json" : Home + "/.codex/hooks.json"
+}
+
+/// hook 里要写的可执行文件路径：优先用 .app 包里的那个
+func hookBinaryPath() -> String {
+    if let exe = Bundle.main.executablePath { return exe }
+    var p = CommandLine.arguments[0]
+    if !p.hasPrefix("/") { p = FileManager.default.currentDirectoryPath + "/" + p }
+    return p
+}
+
+func shellQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+
+func loadJSON(_ path: String) -> Any? {
+    guard let data = FileManager.default.contents(atPath: path) else { return nil }
+    return try? JSONSerialization.jsonObject(with: data)
+}
+
+func saveJSON(_ obj: Any, to path: String) throws {
+    let data = try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+    try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+}
+
+func stamp() -> String {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.dateFormat = "yyyyMMdd-HHmmss"
+    return f.string(from: Date())
+}
+
+/// 备份为「原文件名.bak-时间戳」；同一秒内重复备份时自动加序号
+func backupFile(_ path: String) -> String? {
+    let base = path + ".bak-" + stamp()
+    var dst = base
+    var n = 1
+    while FileManager.default.fileExists(atPath: dst) { dst = base + "-" + "\(n)"; n += 1 }
+    do {
+        try FileManager.default.copyItem(atPath: path, toPath: dst)
+        return dst
+    } catch { return nil }
+}
+
+/// 这一组 hook 是不是 AgentNotch 的
+func isOurs(_ group: [String: Any]) -> Bool {
+    ((group["hooks"] as? [[String: Any]]) ?? []).contains {
+        (($0["command"] as? String) ?? "").contains("AgentNotch") && (($0["command"] as? String) ?? "").contains(" hook ")
+    }
+}
+
+/// 读取配置里的 hooks 字典；文件不存在时返回空字典，文件损坏时返回 nil
+func loadHooks(_ path: String) -> [String: Any]? {
+    guard FileManager.default.fileExists(atPath: path) else { return [:] }
+    guard let obj = loadJSON(path), let root = obj as? [String: Any] else { return nil }
+    return root["hooks"] as? [String: Any] ?? [:]
+}
+
+func installHooks(tool: String, specs: [HookSpec]) -> String {
+    let path = hookConfigPath(tool)
+    let bin = hookBinaryPath()
+    var root: [String: Any]
+    if FileManager.default.fileExists(atPath: path) {
+        guard let obj = loadJSON(path), let d = obj as? [String: Any] else { return "✗ \(path) 不是有效的 JSON 对象，未改动" }
+        root = d
+    } else {
+        root = [:]
+        try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+    }
+    var hooks = root["hooks"] as? [String: Any] ?? [:]
+    var added = 0
+    for spec in specs {
+        var groups = hooks[spec.event] as? [[String: Any]] ?? []
+        guard !groups.contains(where: isOurs) else { continue }
+        var group: [String: Any] = ["hooks": [["type": "command", "command": "\(shellQuote(bin)) hook \(tool)", "timeout": spec.timeout]]]
+        if let m = spec.matcher { group["matcher"] = m }
+        groups.append(group)
+        hooks[spec.event] = groups
+        added += 1
+    }
+    if added == 0 { return "=  \(path) 已是最新，无需改动" }
+    var note = "新建文件"
+    if FileManager.default.fileExists(atPath: path) {
+        guard let bak = backupFile(path) else { return "✗ 无法备份 \(path)，未改动" }
+        note = "备份：\(bak)"
+    }
+    root["hooks"] = hooks
+    do {
+        try saveJSON(root, to: path)
+    } catch {
+        return "✗ 写入 \(path) 失败：\(error.localizedDescription)"
+    }
+    return "✓  \(path) 新增 \(added) 个 hook（\(note)）"
+}
+
+/// 删除 hook 之前先记下每组的新序号：Codex 按「事件:第几组:第几个」记录信任状态
+func codexIndexMap(_ hooks: [String: Any]) -> [String: [Int: Int]] {
+    var map: [String: [Int: Int]] = [:]
+    for (ev, v) in hooks {
+        guard let groups = v as? [[String: Any]] else { continue }
+        var m: [Int: Int] = [:]
+        var n = 0
+        for (i, g) in groups.enumerated() {
+            if isOurs(g) { m[i] = -1 } else { m[i] = n; n += 1 }
+        }
+        map[ev] = m
+    }
+    return map
+}
+
+func snakeCase(_ s: String) -> String {
+    var out = ""
+    for ch in s {
+        if ch.isUppercase, !out.isEmpty { out.append("_") }
+        out.append(Character(ch.lowercased()))
+    }
+    return out
+}
+
+/// Codex 的信任记录存在 config.toml 的 [hooks.state."…hooks.json:事件:组序号:hook序号"] 下。
+/// 删除一组后，同一事件里排在后面的组序号会前移，这里把记录改成新序号，并删掉被移除的那几条。
+func renumberCodexTrust(_ map: [String: [Int: Int]]) -> String {
+    let configPath = Home + "/.codex/config.toml"
+    guard let raw = try? String(contentsOfFile: configPath, encoding: .utf8) else { return "=  \(configPath) 不存在，跳过信任记录" }
+    guard let header = try? NSRegularExpression(pattern: #"^\[hooks\.state\."(?<path>[^"]*):(?<ev>[a-z_]+):(?<gi>\d+):(?<hi>\d+)"\]\s*$"#) else { return "=  跳过信任记录" }
+
+    let lines = raw.components(separatedBy: "\n")
+    var out: [String] = []
+    var i = 0
+    var inState = false
+    var moved = 0
+    var removed = 0
+    while i < lines.count {
+        let line = lines[i]
+        if line.trimmingCharacters(in: .whitespaces) == "[hooks.state]" {
+            inState = true; out.append(line); i += 1; continue
+        }
+        if inState && line.hasPrefix("[") && !line.hasPrefix("[hooks.state.") { inState = false }
+        guard inState, let m = header.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) else {
+            out.append(line); i += 1; continue
+        }
+        var block = [line]
+        while i + 1 < lines.count, !lines[i + 1].trimmingCharacters(in: .whitespaces).isEmpty, !lines[i + 1].hasPrefix("[") {
+            i += 1; block.append(lines[i])
+        }
+        let path = String(line[Range(m.range(withName: "path"), in: line)!])
+        let ev = String(line[Range(m.range(withName: "ev"), in: line)!])
+        let gi = Int(line[Range(m.range(withName: "gi"), in: line)!]) ?? -1
+        // 只处理 hooks.json 这一份文件的记录；事件名对不上的原样保留
+        let known = path.hasSuffix("/.codex/hooks.json")
+        let camel = map.keys.first(where: { snakeCase($0) == ev })
+        if known, let camel, let newIdx = map[camel]?[gi] {
+            if newIdx == -1 {
+                removed += 1
+            } else {
+                if newIdx != gi {
+                    block[0] = line.replacingOccurrences(of: ":\(ev):\(gi):", with: ":\(ev):\(newIdx):")
+                    moved += 1
+                }
+                out.append(contentsOf: block)
+            }
+        } else {
+            out.append(contentsOf: block)
+        }
+        i += 1
+    }
+    if removed == 0 && moved == 0 { return "=  Codex 信任记录无需调整" }
+    guard let bak = backupFile(configPath) else { return "✗ 无法备份 \(configPath)，未改动" }
+    do {
+        try out.joined(separator: "\n").write(toFile: configPath, atomically: true, encoding: .utf8)
+    } catch {
+        return "✗ 更新 \(configPath) 失败：\(error.localizedDescription)"
+    }
+    return "✓  \(configPath) 信任记录：移除 \(removed) 条，重新编号 \(moved) 条（备份：\(bak)）"
+}
+
+func removeHooks(tool: String) -> [String: Any]? {
+    let path = hookConfigPath(tool)
+    guard var hooks = loadHooks(path) else { return nil }
+    var removed = 0
+    for (ev, v) in hooks {
+        guard let groups = v as? [[String: Any]] else { continue }
+        let keep = groups.filter { !isOurs($0) }
+        if keep.count == groups.count { continue }
+        removed += groups.count - keep.count
+        if keep.isEmpty { hooks.removeValue(forKey: ev) } else { hooks[ev] = keep }
+    }
+    guard removed > 0 else { return nil }
+    guard let bak = backupFile(path) else { return nil }
+    guard var root = (loadJSON(path) as? [String: Any]) else { return nil }
+    if hooks.isEmpty { root.removeValue(forKey: "hooks") } else { root["hooks"] = hooks }
+    do {
+        try saveJSON(root, to: path)
+    } catch {
+        return nil
+    }
+    return ["removed": removed, "backup": bak]
+}
+
+func runInstall(tools: [String]) -> Int32 {
+    let bin = hookBinaryPath()
+    print("AgentNotch \(Version)")
+    print("hook 使用的主程序：\(bin)")
+    if !bin.hasSuffix(".app/Contents/MacOS/AgentNotch") {
+        print("⚠️  当前不在 .app 包内运行。请先运行 ./build.sh 安装，再用安装后的程序执行 install。")
+    }
+    for tool in tools {
+        print(installHooks(tool: tool, specs: tool == "claude" ? claudeHookSpecs : codexHookSpecs))
+    }
+    if tools.contains("codex") {
+        print("")
+        print("Codex 还需要一步：在 Codex 里输入 /hooks，把 AgentNotch 的 hook 设为信任，然后重启 Codex 或 ChatGPT 桌面版。")
+    }
+    print("Claude Code 新开的会话会自动生效。")
+    return 0
+}
+
+func runUninstall(tools: [String]) -> Int32 {
+    for tool in tools {
+        let path = hookConfigPath(tool)
+        if tool == "codex", let hooks = loadHooks(path) {
+            print(renumberCodexTrust(codexIndexMap(hooks)))
+        }
+        if let r = removeHooks(tool: tool) {
+            print("✓  \(path) 移除 \(r["removed"]!) 个 hook（备份：\(r["backup"]!)）")
+        } else {
+            print("=  \(path) 没有 AgentNotch 的 hook，无需改动")
+        }
+    }
+    try? FileManager.default.removeItem(atPath: StateDir)
+    print("已删除状态目录 \(StateDir)")
+    print("如不再使用，可手动删除 /Applications/AgentNotch.app")
+    return 0
+}
+
+func runHelp() -> Int32 {
+    print("""
+    AgentNotch \(Version) —— 在 MacBook 的刘海处显示 Claude Code / Codex 的任务状态
+
+    用法:
+      AgentNotch                            启动显示程序（通常由 hook 自动拉起，无需手动运行）
+      AgentNotch hook <claude|codex>        由 hook 调用，读取标准输入并更新状态
+      AgentNotch install [claude|codex]     把 hook 写入 Claude Code / Codex 的配置（默认两者都装）
+      AgentNotch uninstall [claude|codex]  移除 hook（默认两者都卸）
+      AgentNotch status                     列出当前会话状态
+      AgentNotch stat                       显示显示程序的内存与 CPU 占用
+      AgentNotch reset                       清空所有会话状态
+      AgentNotch screens                    输出屏幕与刘海尺寸（排查用）
+    """)
+    return 0
+}
+
+// MARK: - 入口
+
+let args = CommandLine.arguments
+if args.count >= 2 {
+    switch args[1] {
+    case "help", "-h", "--help": exit(runHelp())
+    case "install":
+        let t = args.count >= 3 ? [args[2]] : ["claude", "codex"]
+        if t.contains(where: { $0 != "claude" && $0 != "codex" }) { print("未知工具：\(args[2])"); exit(2) }
+        exit(runInstall(tools: t))
+    case "uninstall":
+        let t = args.count >= 3 ? [args[2]] : ["claude", "codex"]
+        if t.contains(where: { $0 != "claude" && $0 != "codex" }) { print("未知工具：\(args[2])"); exit(2) }
+        exit(runUninstall(tools: t))
+    case "hook":
+        if args.count >= 3 { exit(runHook(tool: args[2])) }
+        print("用法: AgentNotch hook <claude|codex>"); exit(2)
+    case "reset":
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: SessionsDir)) ?? []
+        for f in files where f.hasSuffix(".json") { try? FileManager.default.removeItem(atPath: SessionsDir + "/" + f) }
+        print("已清空")
+        exit(0)
+    case "status": exit(runStatus())
+    case "screens": exit(runScreens())
+    case "stat": exit(runStat())
+    default:
+        print("未知命令：\(args[1])\n")
+        _ = runHelp()
+        exit(2)
+    }
+}
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()
