@@ -2,8 +2,9 @@
 # 编译 AgentNotch.app。用法: ./build.sh [安装目录，默认 /Applications]
 #
 # 可用环境变量:
-#   BUNDLE_ID   应用标识，默认 io.github.peilongan.AgentNotch
-#   VERSION     版本号，默认 0.1.0
+#   BUNDLE_ID          应用标识，默认 io.github.peilongan.AgentNotch
+#   VERSION            版本号，默认读取 VERSION 文件
+#   CODESIGN_IDENTITY  签名身份，默认 "-"（ad-hoc）；填 Developer ID 时启用加固运行时与时间戳
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -11,7 +12,8 @@ APP="build/AgentNotch.app"
 BIN="$APP/Contents/MacOS/AgentNotch"
 DEST="${1:-/Applications}"
 BUNDLE_ID="${BUNDLE_ID:-io.github.peilongan.AgentNotch}"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-$(tr -d '[:space:]' < VERSION)}"
+SIGN="${CODESIGN_IDENTITY:--}"
 
 if ! command -v swiftc >/dev/null 2>&1; then
   echo "未找到 swiftc，请先安装 Xcode 或命令行工具: xcode-select --install" >&2
@@ -48,7 +50,12 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --sign - "$APP"
+if [ "$SIGN" = "-" ]; then
+  codesign --force --sign - "$APP"
+else
+  codesign --force --sign "$SIGN" --options runtime --timestamp --deep "$APP"
+  codesign --verify --verbose=2 "$APP" >/dev/null 2>&1 || { echo "签名校验失败" >&2; exit 1; }
+fi
 echo "built: $(pwd)/$APP"
 
 if [ -d "$DEST" ] && [ -w "$DEST" ]; then

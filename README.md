@@ -33,6 +33,12 @@
 
 ## 安装
 
+### 从 DMG 安装（分发用）
+
+从 [Releases](https://github.com/peilongan/AgentNotch/releases) 下载 `AgentNotch-<版本>.dmg`，打开后把 AgentNotch 拖进 Applications 即可，随后按下面的「注册 hook」执行一次。DMG 里附有「安装说明.txt」。
+
+### 从源码编译
+
 ```bash
 git clone https://github.com/peilongan/AgentNotch.git agentnotch
 cd agentnotch
@@ -46,7 +52,6 @@ cd agentnotch
 ```bash
 /Applications/AgentNotch.app/Contents/MacOS/AgentNotch install
 ```
-
 可以只装其中一个：`AgentNotch install claude` 或 `AgentNotch install codex`。
 
 安装会做两件事：
@@ -130,7 +135,20 @@ Claude Code / Codex ──hook──> AgentNotch hook <工具名>
 - **显示程序**：用系统的文件变更通知监听状态目录，有变化时重新读取所有会话文件并重绘面板。
 - **刘海定位**：通过系统提供的菜单栏左右可用区域计算刘海的位置和宽度，外接显示器不受影响。
 
-整个程序是一个 Swift 源文件（`Sources/main.swift`），同时包含 hook 模式和显示程序。
+整个程序是一个 Swift 源文件（`Sources/main.swift`），同时包含 hook 模式、显示程序和诊断窗口。
+
+### 项目结构
+
+这是一个「脚本构建」的项目，没有 `Package.swift` 或 `.xcodeproj`：`build.sh` 直接用 `swiftc` 编译源文件并组装出标准的 `.app` bundle（Info.plist、图标、签名），`dmg.sh` 再把 bundle 装进 DMG。这样不需要 Xcode 工程文件，也不引入 SwiftPM 的产物目录；代价是不能用 Xcode 的断点调试和 XCTest。
+
+| 文件 | 作用 |
+|---|---|
+| `Sources/main.swift` | 全部 Swift 源码 |
+| `build.sh` | 编译并组装 `.app`，可选安装到指定目录 |
+| `dmg.sh` | 生成可分发的 DMG |
+| `VERSION` | 版本号，`build.sh` 与 `dmg.sh` 共用 |
+| `icon/` | 图标源图与图标集 |
+| `tests/test_install.py` | 安装/卸载的端到端测试 |
 
 ## 开发
 
@@ -140,6 +158,25 @@ python3 tests/test_install.py /tmp/AgentNotch-build/AgentNotch.app/Contents/MacO
 ```
 
 测试在临时的用户目录里运行，不会修改真实的 Claude Code 和 Codex 配置。
+
+### 打 DMG 包
+
+```bash
+./dmg.sh              # 版本号读 VERSION
+./dmg.sh 0.2.0        # 也可临时指定
+```
+
+产物在 `dist/AgentNotch-<版本>.dmg`，包含一个带签名和图标的 `AgentNotch.app`、`Applications` 快捷方式和「安装说明.txt」。脚本会挂载回读校验内容后自动卸载，不会改动 `/Applications` 里已安装的版本。
+
+默认用 ad-hoc 签名（`-`）。从网络下载的 DMG 会被 Gatekeeper 标记隔离，用户需右键「打开」或执行 `xattr -d com.apple.quarantine /Applications/AgentNotch.app`。若已有 Developer ID，可这样打包：
+
+```bash
+CODESIGN_IDENTITY="Developer ID Application: <名字> (<TEAMID>)" ./dmg.sh
+```
+
+此时会启用加固运行时与时间戳，并对 DMG 本身签名，之后还需用 `notarytool` 公证并 staple 才能免提示安装。
+
+想要带背景图和自定义图标位置的精美 DMG，可以用 `brew install create-dmg` 替代 `dmg.sh`（当前脚本只做最小可用版本）。
 
 应用图标在 `icon/` 下：`AppIcon.png` 是 2048×2048 的源图，`AppIcon.icns` 是构建时复制到 .app 里的图标集。`build.sh` 会自动带上图标，找不到 `AppIcon.icns` 时只会给出警告，不影响编译。
 
