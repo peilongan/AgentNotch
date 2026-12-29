@@ -7,3 +7,6 @@ build/
 *.swp
 .idea/
 .vscode/
+
+# 图像工具的内部元数据
+*.miora
