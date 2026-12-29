@@ -22,7 +22,7 @@ fi
 
 rm -rf build
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-swiftc -O -framework AppKit -framework CoreServices Sources/main.swift -o "$BIN"
+AGENTNOTCH_VERSION="$VERSION" swiftc -O -framework AppKit -framework CoreServices Sources/main.swift -o "$BIN"
 if [ -f icon/AppIcon.icns ]; then
   cp icon/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 else

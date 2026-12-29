@@ -77,8 +77,18 @@ shutil.rmtree(H); os.makedirs(H + "/.codex")
 open(CFG, "w").write("model = \"gpt\"\n")
 check("没有任何 hook 时卸载不报错", "无需改动" in run("uninstall"))
 check("help", "install" in run("help") and "doctor --ui" in run("--help"))
-check("doctor 能输出诊断报告", "AgentNotch 0.1.0 诊断" in run("doctor"))
+check("doctor 能输出诊断报告", "AgentNotch" in run("doctor") and "诊断" in run("doctor"))
 check("未知命令返回码 2 并打印帮助", subprocess.run([BIN, "bogus"], env=ENV, capture_output=True, text=True).returncode == 2)
 check("install 遇到损坏的 JSON 不改动", broken_json_untouched())
+
+print("== 6. 刘海检测与屏幕选择")
+# --selftest 输出每块屏的刘海几何与最终选择
+st = subprocess.run([BIN, "--selftest"], env=ENV, capture_output=True, text=True).stdout
+check("selftest 输出屏幕信息", "screen name=" in st and "target=" in st, st.strip().splitlines()[:2])
+notched_line = next((l for l in st.splitlines() if "notch=" in l and "notch=none" not in l), "")
+check("识别到带刘海的屏", bool(notched_line), notched_line)
+if notched_line:
+    check("首选带刘海的主屏", "target=Built-in Retina Display" in st or ("main=true" in notched_line and "target=" in st), st.strip().splitlines()[-1])
+
 print("\nALL PASS" if ok else "\nFAILED")
 sys.exit(0 if ok else 1)

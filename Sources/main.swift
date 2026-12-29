@@ -8,6 +8,29 @@ let Home = FileManager.default.homeDirectoryForCurrentUser.path
 let StateDir = Home + "/.local/state/agentnotch"
 let SessionsDir = StateDir + "/sessions"
 let PidFile = StateDir + "/app.pid"
+/// 用户在诊断窗口里选择的刘海所在屏幕（localizedName）。只有一块带刘海的屏时不需要它
+let ScreenPrefFile = StateDir + "/screen.txt"
+
+/// 某块屏的刘海几何；没有刘海或 macOS 没给出可用区域时返回 nil
+func notchMetrics(_ screen: NSScreen) -> (w: CGFloat, h: CGFloat)? {
+    guard screen.safeAreaInsets.top > 0 else { return nil }
+    guard let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea,
+          right.minX > left.maxX else { return nil }
+    return (right.minX - left.maxX, screen.safeAreaInsets.top)
+}
+
+/// 当前应该显示在哪块屏上：
+/// 1. 用户在诊断窗口里选过、且仍带刘海的屏
+/// 2. 带刘海的主屏
+/// 3. 第一块带刘海的屏
+/// 都没有时返回 nil，调用方据此进入「无刘海」降级
+func targetNotchedScreen() -> NSScreen? {
+    let notched = NSScreen.screens.filter { notchMetrics($0) != nil }
+    guard !notched.isEmpty else { return nil }
+    if let pref = (try? String(contentsOfFile: ScreenPrefFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !pref.isEmpty, let hit = notched.first(where: { $0.localizedName == pref }) { return hit }
+    return notched.first(where: { $0 == NSScreen.main }) ?? notched[0]
+}
 
 struct Session: Codable {
     var tool: String      // claude | codex
@@ -77,12 +100,12 @@ func agentPid() -> Int {
 
 // MARK: - hook 模式：读取 stdin 的 hook JSON，写入状态文件
 
-func ensureAppRunning() {
-    if let txt = try? String(contentsOfFile: PidFile, encoding: .utf8),
-       let pid = Int(txt.trimmingCharacters(in: .whitespacesAndNewlines)),
-       processAlive(pid), procPath(pid)?.hasSuffix("AgentNotch") == true { return }
-    guard Bundle.main.bundlePath.hasSuffix(".app") else { return }
-    let args: [String] = ["/usr/bin/open", "-g", Bundle.main.bundlePath]
+/// 启动一个 .app（不阻塞、不等待）
+func launchApp(at path: String, arguments: [String] = []) {
+    guard path.hasSuffix(".app") else { return }
+    var args: [String] = ["/usr/bin/open", "-g", "-n"]
+    if !arguments.isEmpty { args += ["--args"] + arguments }
+    args.append(path)
     var cargs: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
     defer { cargs.forEach { free($0) } }
     var attr: posix_spawnattr_t?
@@ -90,6 +113,36 @@ func ensureAppRunning() {
     posix_spawnattr_setpgroup(&attr, 0)
     posix_spawnp(nil, "/usr/bin/open", &attr, nil, &cargs, nil)
     posix_spawnattr_destroy(&attr)
+}
+
+/// 通过可执行文件路径读取其版本号（读所在 bundle 的 Info.plist），用于判断旧实例是否是同一版本
+func pathVersion(_ exePath: String) -> String? {
+    let contents = (exePath as NSString).deletingLastPathComponent
+    if let v = Bundle(path: contents)?.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty { return v }
+    // 兜底：直接读 Info.plist 里的 CFBundleShortVersionString 文本
+    guard let xml = try? String(contentsOfFile: ((contents as NSString).deletingLastPathComponent) + "/Info.plist", encoding: .utf8),
+          let r1 = xml.range(of: "<key>CFBundleShortVersionString</key>"),
+          let r2 = xml.range(of: "<string>", range: r1.upperBound..<xml.endIndex),
+          let r3 = xml.range(of: "</string>", range: r2.upperBound..<xml.endIndex) else { return nil }
+    return String(xml[r2.upperBound..<r3.lowerBound])
+}
+
+/// 显示程序没有在运行（或版本不同）时把它拉起来。
+/// - 同一路径同一版本已在运行：什么都不做
+/// - 不同路径或不同版本（覆盖升级后仍跑着旧进程）：结束旧实例再拉起新版，让它接管
+/// 新实例启动时（AppDelegate.becomePrimary）还会再检查一次，处理「新版先启动、旧版后退出」的竞争。
+func ensureAppRunning() {
+    let selfPath = Bundle.main.bundlePath
+    if let txt = try? String(contentsOfFile: PidFile, encoding: .utf8),
+       let pid = Int(txt.trimmingCharacters(in: .whitespacesAndNewlines)),
+       processAlive(pid), let oldPath = procPath(pid), oldPath.hasSuffix("AgentNotch") {
+        if oldPath == selfPath + "/Contents/MacOS/AgentNotch", pathVersion(oldPath) == Version { return }
+        kill(pid_t(pid), SIGTERM)
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline && processAlive(pid) { Thread.sleep(forTimeInterval: 0.1) }
+        if processAlive(pid) { kill(pid_t(pid), SIGKILL) }
+    }
+    launchApp(at: selfPath)
 }
 
 func oneLine(_ s: String, _ max: Int) -> String {
@@ -286,16 +339,16 @@ func collectChecks() -> [Check] {
 
     // 1. 系统与刘海
     let v = ProcessInfo.processInfo.operatingSystemVersion
-    let notched = NSScreen.screens.filter { $0.safeAreaInsets.top > 0 }
-    if let sc = notched.first {
-        let left = sc.auxiliaryTopLeftArea ?? .zero, right = sc.auxiliaryTopRightArea ?? .zero
-        let w = right.minX > left.maxX ? right.minX - left.maxX : 0
+    let os = "macOS \(v.majorVersion).\(v.minorVersion).\(v.patchVersion)"
+    let notched = NSScreen.screens.filter { notchMetrics($0) != nil }
+    if let sc = targetNotchedScreen(), let m = notchMetrics(sc) {
+        let extra = notched.count > 1 ? "（共 \(notched.count) 块带刘海的屏，当前用 \(sc.localizedName)）" : ""
         out.append(Check(title: "刘海与屏幕",
-                         detail: "macOS \(v.majorVersion).\(v.minorVersion).\(v.patchVersion) · 刘海 \(Int(w))×\(Int(sc.safeAreaInsets.top))pt · 屏幕 \(NSScreen.screens.count) 块",
+                         detail: "\(os) · 刘海 \(Int(m.w))×\(Int(m.h))pt · 屏幕 \(NSScreen.screens.count) 块\(extra)",
                          level: notched.count > 1 ? .warn : .ok))
     } else {
         out.append(Check(title: "刘海与屏幕",
-                         detail: "macOS \(v.majorVersion).\(v.minorVersion).\(v.patchVersion) · 未检测到带刘海的屏幕，面板会退回主屏",
+                         detail: "\(os) · 未检测到带刘海的屏幕，面板不会显示（状态统计与诊断仍可通过命令行使用）",
                          level: .fail))
     }
 
@@ -369,8 +422,7 @@ func collectChecks() -> [Check] {
     return out
 }
 
-func doctorText() -> String {
-    let checks = collectChecks()
+func doctorText(_ checks: [Check] = collectChecks()) -> String {
     var lines = ["AgentNotch \(Version) 诊断"]
     for c in checks { lines.append("\(c.level.rawValue) \(c.title) — \(c.detail)") }
     let bad = checks.filter { $0.level != .ok }
@@ -384,7 +436,7 @@ func doctorText() -> String {
         tips.append("运行 AgentNotch install 重新注册 hook")
     }
     if checks.contains(where: { $0.title == "刘海与屏幕" && $0.level == .fail }) {
-        tips.append("当前屏幕没有刘海，本程序需要带刘海的 MacBook")
+        tips.append("当前没有带刘海的屏幕，本程序不会显示面板；状态统计和诊断仍可用命令行")
     }
     if bad.isEmpty {
         lines.append("全部正常。让 Claude Code 或 Codex 跑一个任务，看刘海是否出现状态。")
@@ -398,8 +450,9 @@ func doctorText() -> String {
 }
 
 func runDoctorCLI() -> Int32 {
-    print(doctorText())
-    return collectChecks().contains(where: { $0.level == .fail }) ? 1 : 0
+    let checks = collectChecks()
+    print(doctorText(checks))
+    return checks.contains(where: { $0.level == .fail }) ? 1 : 0
 }
 
 // MARK: - 刘海视图
@@ -445,7 +498,14 @@ final class IslandView: NSView {
     var onDoctor: (() -> Void)?
     var rowFrames: [Int: CGRect] = [:]
     var actionFrame: CGRect?
-    let pulse = CAShapeLayer()
+    var screenRowFrame: CGRect?
+    /// 当前选中的是哪块屏，以及全部带刘海的屏；多块带刘海的屏时在悬浮列表底部提供切换
+    var currentScreenName: String = ""
+    var notchedScreenNames: [String] = []
+    var onSwitchScreen: ((String) -> Void)?
+    /// 无刘海的 Mac 上不使用刘海面板，改为菜单栏图标 + 状态文字
+    var fallbackMode = false
+    var pulse = CAShapeLayer()
     private var tracking: NSTrackingArea?
     let doneShow: Double = 15
     let pad: CGFloat = 16
@@ -469,6 +529,25 @@ final class IslandView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    /// 无刘海模式：普通圆角气泡，左侧状态点 + 「名称 · 状态」，不贴刘海
+    func drawFallback() {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let sum = summary
+        let w = bounds.width, h = bounds.height
+        let path = CGMutablePath()
+        path.addRoundedRect(in: CGRect(x: 0, y: 0, width: w, height: h), cornerWidth: 10, cornerHeight: 10)
+        ctx.addPath(path)
+        ctx.setFillColor(NSColor.black.withAlphaComponent(0.92).cgColor)
+        ctx.fillPath()
+
+        let cy = h / 2
+        guard !sum.names.isEmpty else { return }
+        stateColor(sum.state).setFill()
+        NSBezierPath(ovalIn: CGRect(x: 12, y: cy - 4, width: 8, height: 8)).fill()
+        let label = measure("\(sum.names) · \(stateLabel(sum.state))", weight: .regular)
+        label.draw(at: CGPoint(x: 26, y: cy - label.size().height / 2))
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -522,10 +601,13 @@ final class IslandView: NSView {
         return pad + dotGap + namesW + notchW + stateW + pad
     }
 
+    /// 悬浮列表底部额外行的高度：诊断入口，以及多块刘海屏时的屏幕切换行
+    var extraRowsH: CGFloat { 28 + (notchedScreenNames.count > 1 ? 28 : 0) }
+
     /// 鼠标悬浮时面板的尺寸（与当前是否悬浮无关）
     var expandedSize: (CGFloat, CGFloat) {
         let listH = CGFloat(max(rows.count, 1)) * 24
-        return (max(naturalWidth, 460), notchH + 16 + listH + 28)
+        return (max(naturalWidth, 460), notchH + 16 + listH + extraRowsH)
     }
 
     /// 面板需要的宽高；没有要显示的内容时就是刘海自身的尺寸
@@ -547,6 +629,7 @@ final class IslandView: NSView {
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         if let r = actionFrame, r.contains(p) { onDoctor?(); return }
+        if let r = screenRowFrame, r.contains(p) { onSwitchScreen?(""); return }
         for (i, r) in rowFrames where r.contains(p) {
             let rows = self.rows
             if i < rows.count { onSelect?(rows[i]) }
@@ -571,8 +654,10 @@ final class IslandView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        if fallbackMode { drawFallback(); return }
         rowFrames.removeAll()
         actionFrame = nil
+        screenRowFrame = nil
         let sum = summary
         if sum.names.isEmpty && !hover { setPulse(nil); return }
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -664,14 +749,49 @@ final class IslandView: NSView {
         actionA.draw(at: CGPoint(x: action.minX + 10, y: action.minY + 3))
         let chevA = measure("›", color: gray, weight: .regular)
         chevA.draw(at: CGPoint(x: action.maxX - 14, y: action.minY + 3))
+
+        // 多块带刘海的屏时，提供屏幕切换行「显示屏幕：<当前> ›」
+        if notchedScreenNames.count > 1 {
+            let row = CGRect(x: 10, y: y + 28, width: w - 20, height: 22)
+            screenRowFrame = row
+            NSColor.white.withAlphaComponent(0.07).setFill()
+            NSBezierPath(roundedRect: row, xRadius: 6, yRadius: 6).fill()
+            let screenA = measure("显示屏幕：\(currentScreenName) ›", color: gray, weight: .regular)
+            screenA.draw(at: CGPoint(x: row.minX + 10, y: row.minY + 3))
+        }
     }
 }
+
+/// 首次运行引导的触发条件：至少有一个工具配置存在（说明装了 Claude Code / Codex），
+/// 但两边都还没有任何 AgentNotch hook。部分注册的情况不自动弹窗，留给 doctor 汇报。
+/// 因为程序以 LSUIElement 启动时还没取到 NSScreen，引导判定必须在应用初始化前算好。
+let anyToolConfigured = FileManager.default.fileExists(atPath: hookConfigPath("claude"))
+    || FileManager.default.fileExists(atPath: hookConfigPath("codex"))
+func setupGuideWanted(claude: [(String, Int)], codex: [(String, Int)]) -> Bool {
+    anyToolConfigured && claude.isEmpty && codex.isEmpty
+}
+/// 启动时算一次即可：有工具配置但两边都没注册 hook 时打开首次运行引导
+var pendingSetupGuide = setupGuideWanted(claude: hookStats("claude").positions, codex: hookStats("codex").positions)
+
+/// 测试用的覆盖开关（正常使用不设置）：
+/// - AGENTNOTCH_FORCE_FALLBACK=1  当作无刘海环境，走菜单栏降级
+/// - AGENTNOTCH_FAKE_SCREENS="A,B" 假装有多块带刘海的屏，用于验证屏幕切换行
+let ForceFallback = ProcessInfo.processInfo.environment["AGENTNOTCH_FORCE_FALLBACK"] == "1"
+let FakeScreenNames: [String] = (ProcessInfo.processInfo.environment["AGENTNOTCH_FAKE_SCREENS"] ?? "")
+    .split(separator: ",").map(String.init)
 
 // MARK: - 面板与应用
 
 final class IslandPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+}
+
+/// 当前实例是否持有 PidFile（becomePrimary 写入时记录）。退出时只有持有者才删除它
+var ownerPid = 0
+
+func cleanupPidFile() {
+    if ownerPid != 0, ownerPid == displayPid() { try? FileManager.default.removeItem(atPath: PidFile) }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -682,10 +802,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var staleTimer: Timer?
     var exitTimer: Timer?
     var lastChange = Date()
+    var sigSource: DispatchSourceSignal?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         try? FileManager.default.createDirectory(atPath: StateDir, withIntermediateDirectories: true)
-        try? "\(getpid())".write(toFile: PidFile, atomically: true, encoding: .utf8)
+        // 只有真正持有 PidFile 的实例退出时才删除它，避免重复启动的实例把别人的 PID 删掉
+        atexit { cleanupPidFile() }
+        becomePrimary()
 
         view = IslandView(frame: .zero)
         view.onSelect = { [weak self] s in self?.activate(s) }
@@ -706,19 +829,149 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.becomesKeyOnlyIfNeeded = true
         panel.contentView = view
         panel.alphaValue = 1
+        view.onSwitchScreen = { [weak self] _ in self?.cycleScreen() }
+        setupMenuBar()
         layout(animate: false)
-        panel.orderFrontRegardless()
+        applyMode()
 
         startWatching()
         reload()
+        // 诊断窗口切了屏幕后发 SIGUSR1，重新布局并唤醒显示
+        signal(SIGUSR1, SIG_IGN)
+        sigSource = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+        sigSource?.setEventHandler { [weak self] in
+            self?.layout(animate: false)
+            self?.applyMode()
+            self?.updateMenuBar()
+        }
+        sigSource?.resume()
+        // 首次运行或 hook 没注册时，主动打开诊断窗口引导，避免「装了但没反应」
+        promptSetupIfNeeded()
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                           object: nil, queue: .main) { [weak self] _ in
-            self?.layout(animate: false)
+            guard let self = self else { return }
+            self.layout(animate: false)
+            self.applyMode()
+            self.updateMenuBar()
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        try? FileManager.default.removeItem(atPath: PidFile)
+        // PidFile 的清理交给 atexit，避免重复启动时实例退出把别人的 PID 删掉
+    }
+
+    // MARK: 覆盖升级与单实例接管
+
+    /// 启动时决定自己是不是真正的显示进程：
+    /// - PidFile 指向同版本且仍在运行的实例：说明这次启动是重复的，把自己交给它，直接退出
+    /// - PidFile 指向旧版本（覆盖升级后仍在运行的老进程）：结束它并接管
+    /// 同版本立即退出、旧版本结束旧实例，两种情况都在 2 秒内完成，不会出现两个面板。
+    func becomePrimary() {
+        let me = Int(getpid())
+        if let txt = try? String(contentsOfFile: PidFile, encoding: .utf8),
+           let old = Int(txt.trimmingCharacters(in: .whitespacesAndNewlines)),
+           old != me, processAlive(old), let oldPath = procPath(old), oldPath.hasSuffix("AgentNotch") {
+            if pathVersion(oldPath) == Version {
+                // 同版本已经在跑：不抢占，直接退出
+                exit(0)
+            }
+            // 覆盖升级：结束旧实例并接管
+            kill(pid_t(old), SIGTERM)
+            let waitEnd = Date().addingTimeInterval(2)
+            while Date() < waitEnd && processAlive(old) { Thread.sleep(forTimeInterval: 0.1) }
+            if processAlive(old) { kill(pid_t(old), SIGKILL) }
+        }
+        ownerPid = me
+        try? "\(me)".write(toFile: PidFile, atomically: true, encoding: .utf8)
+    }
+
+    // MARK: 无刘海降级 / 菜单栏
+
+    var statusBar: NSStatusItem?
+
+    func setupMenuBar() {
+        statusBar = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        guard let button = statusBar?.button else { return }
+        button.image = NSImage(systemSymbolName: "bolt.fill", accessibilityDescription: "AgentNotch")
+        button.imagePosition = .imageLeading
+        button.target = self
+        button.action = #selector(menuBarTapped)
+        button.toolTip = "AgentNotch"
+        updateMenuBar()
+    }
+
+    /// 菜单栏图标旁直接显示「名称 · 状态」：有刘海时内容在刘海两侧，这里只留图标；
+    /// 无刘海时这是唯一的状态展示位置。点击会弹出会话列表，任何模式下都一样。
+    func updateMenuBar() {
+        guard let button = statusBar?.button else { return }
+        let sum = view.summary
+        if view.fallbackMode && !sum.names.isEmpty {
+            button.title = " \(sum.names) · \(stateLabel(sum.state))"
+        } else {
+            button.title = ""
+        }
+    }
+
+    @objc func menuBarTapped() {
+        guard let item = statusBar, let button = item.button else { return }
+        if view.fallbackMode && view.rows.isEmpty {
+            // 无刘海模式没有任务时，点图标直接进诊断窗口
+            DoctorWindowController.shared.show()
+            return
+        }
+        let menu = NSMenu()
+        let sum = view.summary
+        menu.addItem(withTitle: sum.names.isEmpty ? "暂无运行中的任务" : "\(sum.names) · \(stateLabel(sum.state))", action: nil, keyEquivalent: "")
+        for s in view.rows {
+            let title = "  \(s.tool == "claude" ? "Claude" : s.tool == "codex" ? "Codex" : s.tool)  \(stateLabel(s.state))  ·  \(s.project)"
+            let mi = NSMenuItem(title: title, action: #selector(menuSelectSession(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = s.session
+            menu.addItem(mi)
+        }
+        if !view.rows.isEmpty { menu.addItem(.separator()) }
+        let doc = NSMenuItem(title: "诊断与设置…", action: #selector(openDoctorFromMenu), keyEquivalent: "")
+        doc.target = self
+        menu.addItem(doc)
+        item.menu = menu
+        item.button?.performClick(nil)
+        item.menu = nil
+    }
+
+    @objc func menuSelectSession(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let s = view.sessions.first(where: { $0.session == id }) else { return }
+        activate(s)
+    }
+
+    @objc func openDoctorFromMenu() { DoctorWindowController.shared.show() }
+
+    /// 有带刘海的屏且没有被强制降级时用刘海面板，否则退到菜单栏
+    func applyMode() {
+        let useNotch = !ForceFallback && view.notchedScreenNames.isEmpty == false
+        let prev = view.fallbackMode
+        view.fallbackMode = !useNotch
+        if prev != view.fallbackMode { view.needsDisplay = true }
+        updateMenuBar()
+    }
+
+    // MARK: 首次运行引导
+
+    func promptSetupIfNeeded() {
+        if pendingSetupGuide {
+            pendingSetupGuide = false
+            DoctorWindowController.shared.showGuide()
+        }
+    }
+
+    func cycleScreen() {
+        guard view.notchedScreenNames.count > 1 else { return }
+        if let cur = view.notchedScreenNames.firstIndex(of: view.currentScreenName) {
+            let next = view.notchedScreenNames[(cur + 1) % view.notchedScreenNames.count]
+            try? FileManager.default.createDirectory(atPath: StateDir, withIntermediateDirectories: true)
+            try? next.write(toFile: ScreenPrefFile, atomically: true, encoding: .utf8)
+            layout(animate: false)
+        }
     }
 
     func startWatching() {
@@ -734,19 +987,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func notchedScreen() -> NSScreen? {
-        NSScreen.screens.first { $0.safeAreaInsets.top > 0 }
+        targetNotchedScreen()
     }
 
     func layout(animate: Bool) {
-        guard let screen = notchedScreen() ?? NSScreen.main else { return }
+        let screens = NSScreen.screens.filter { notchMetrics($0) != nil }
+        view.notchedScreenNames = FakeScreenNames.isEmpty ? screens.map { $0.localizedName } : FakeScreenNames
+        view.currentScreenName = ""
+        guard !ForceFallback, let screen = notchedScreen(), let m = notchMetrics(screen) else {
+            hidePanel()
+            return
+        }
+        view.fallbackMode = false
+        view.currentScreenName = screen.localizedName
+        view.notchW = m.w
+        view.notchH = m.h
         let f = screen.frame
-        let inset = screen.safeAreaInsets.top
-        let left = screen.auxiliaryTopLeftArea ?? .zero, right = screen.auxiliaryTopRightArea ?? .zero
-        let notchW: CGFloat = (right.minX > left.maxX) ? right.minX - left.maxX : 200
-        view.notchW = notchW
-        view.notchH = inset > 0 ? inset : 24
         let (w, h) = view.wantedSize
         let target = CGRect(x: f.midX - w / 2, y: f.maxY - h, width: w, height: h)
+        if panel.isVisible == false { panel.orderFrontRegardless() }
         if animate {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.22
@@ -759,9 +1018,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         view.needsDisplay = true
     }
 
+    /// 没有带刘海的屏幕时不显示面板，交给菜单栏图标承载状态（不再画一个假的刘海）
+    func hidePanel() {
+        view.hover = false
+        if panel.isVisible { panel.orderOut(nil) }
+        applyMode()
+        updateMenuBar()
+    }
+
     /// 鼠标悬浮时面板占据的区域
     func hoverFrame() -> CGRect {
-        guard let screen = notchedScreen() ?? NSScreen.main else { return .zero }
+        guard let screen = notchedScreen() else { return .zero }
         let (w, h) = view.expandedSize
         let f = screen.frame
         return CGRect(x: f.midX - w / 2, y: f.maxY - h, width: w, height: h)
@@ -867,13 +1134,18 @@ let codexHookSpecs: [HookSpec] = [
     .init(event: "SessionEnd", timeout: 3),
 ]
 
-let Version = "0.1.0"
+/// 显示程序版本：构建时由 build.sh 通过 AGENTNOTCH_VERSION 注入，未注入时读 bundle 的 Info.plist
+let Version: String = {
+    if let v = ProcessInfo.processInfo.environment["AGENTNOTCH_VERSION"], !v.isEmpty { return v }
+    if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty { return v }
+    return "0.0.0"
+}()
 
 func hookConfigPath(_ tool: String) -> String {
     tool == "claude" ? Home + "/.claude/settings.json" : Home + "/.codex/hooks.json"
 }
 
-/// hook 里要写的可执行文件路径：优先用 .app 包里的那个
+/// hook 里要写的可执行文件路径：用 .app 包里的那个
 func hookBinaryPath() -> String {
     if let exe = Bundle.main.executablePath { return exe }
     var p = CommandLine.arguments[0]
@@ -1166,21 +1438,50 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
     static let shared = DoctorWindowController()
     var window: NSWindow?
     private var header: NSTextField!
+    private var hint: NSTextField!
     private var scroll: NSScrollView!
     private var list = DoctorListView()
     private var restoreAccessory = false
+    private var actionButtons: [NSButton] = []
+    /// 首次运行引导：标题和提示不同，只保留「注册 hook」「刷新」等关键动作
+    private var guided = false
 
     func show() {
-        if let w = window, w.isVisible {
-            w.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            refresh()
-            return
+        guided = false
+        present()
+    }
+
+    /// 首次运行 / 未注册 hook 时的引导窗口：和诊断窗口是同一个，只是标题与提示更有指向性
+    func showGuide() {
+        guided = true
+        present()
+    }
+
+    private func present() {
+        if let w = window {
+            if guided {
+                w.title = "AgentNotch 开始使用"
+                hint.stringValue = "还没注册 hook：点「注册 hook」写入 Claude Code / Codex 配置，然后让它们跑一个任务。"
+                hint.textColor = .labelColor
+                if !w.isVisible { w.makeKeyAndOrderFront(nil) }
+                NSApp.activate(ignoringOtherApps: true)
+                refresh()
+                return
+            }
+            if w.isVisible {
+                w.title = "AgentNotch 诊断"
+                hint.stringValue = "检查 hook 注册、Codex 信任、刘海几何与显示程序状态；异常时可用下方按钮处理"
+                hint.textColor = .secondaryLabelColor
+                w.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+                refresh()
+                return
+            }
         }
         let W: CGFloat = 660, H: CGFloat = 560
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: W, height: H),
                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        w.title = "AgentNotch 诊断"
+        w.title = guided ? "AgentNotch 开始使用" : "AgentNotch 诊断"
         w.isReleasedWhenClosed = false
         w.delegate = self
         w.center()
@@ -1190,9 +1491,11 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
         header.font = .systemFont(ofSize: 13, weight: .semibold)
         header.frame = NSRect(x: 18, y: H - 44, width: W - 36, height: 20)
         header.autoresizingMask = [.width, .minYMargin]
-        let hint = NSTextField(labelWithString: "检查 hook 注册、Codex 信任、刘海几何与显示程序状态；异常时可用下方按钮处理")
+        hint = NSTextField(labelWithString: guided
+            ? "还没注册 hook：点「注册 hook」写入 Claude Code / Codex 配置，然后让它们跑一个任务。"
+            : "检查 hook 注册、Codex 信任、刘海几何与显示程序状态；异常时可用下方按钮处理")
         hint.font = .systemFont(ofSize: 11)
-        hint.textColor = .secondaryLabelColor
+        hint.textColor = guided ? .labelColor : .secondaryLabelColor
         hint.frame = NSRect(x: 18, y: H - 66, width: W - 36, height: 16)
         hint.autoresizingMask = [.width, .minYMargin]
 
@@ -1210,6 +1513,7 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
             [("打开状态目录", #selector(openStateDir)), ("复制诊断报告", #selector(copyReport)),
              ("复制 /hooks 指引", #selector(copyGuide))]
         ]
+        actionButtons = []
         for (r, row) in rows.enumerated() {
             let bw = (W - 36 - CGFloat(row.count - 1) * 8) / CGFloat(row.count)
             for (i, item) in row.enumerated() {
@@ -1217,6 +1521,27 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
                 b.bezelStyle = .rounded
                 b.font = .systemFont(ofSize: 11)
                 b.frame = NSRect(x: 18 + CGFloat(i) * (bw + 8), y: 52 - CGFloat(r) * 34, width: bw, height: 28)
+                b.autoresizingMask = [.width, .minYMargin]
+                content.addSubview(b)
+                actionButtons.append(b)
+            }
+        }
+        // 多块带刘海的屏幕时，在按钮区上方加一行屏幕切换
+        let notched = NSScreen.screens.filter { notchMetrics($0) != nil }
+        if notched.count > 1 {
+            let label = NSTextField(labelWithString: "刘海显示屏幕：")
+            label.font = .systemFont(ofSize: 11)
+            label.textColor = .secondaryLabelColor
+            label.frame = NSRect(x: 18, y: 118, width: 96, height: 18)
+            label.autoresizingMask = [.width, .minYMargin]
+            content.addSubview(label)
+            let current = targetNotchedScreen()?.localizedName ?? ""
+            for (i, sc) in notched.enumerated() {
+                let b = NSButton(radioButtonWithTitle: sc.localizedName, target: self, action: #selector(pickScreen(_:)))
+                b.font = .systemFont(ofSize: 11)
+                b.tag = i
+                b.state = sc.localizedName == current ? .on : .off
+                b.frame = NSRect(x: 118 + CGFloat(i) * 180, y: 116, width: 172, height: 18)
                 b.autoresizingMask = [.width, .minYMargin]
                 content.addSubview(b)
             }
@@ -1236,9 +1561,28 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
         let ok = checks.filter { $0.level == .ok }.count
         let warn = checks.filter { $0.level == .warn }.count
         let fail = checks.filter { $0.level == .fail }.count
-        header.stringValue = "\(ok) 项正常 · \(warn) 项提醒 · \(fail) 项异常"
+        header.stringValue = (guided ? "首次使用：" : "") + "\(ok) 项正常 · \(warn) 项提醒 · \(fail) 项异常"
         header.textColor = fail > 0 ? .systemRed : (warn > 0 ? .systemOrange : .systemGreen)
         list.refresh(checks, width: scroll.contentSize.width)
+        // 引导模式下，关键按钮文案更直接
+        if guided, let first = actionButtons.first(where: { $0.title == "重新注册 hook" }) {
+            let bothEmpty = hookStats("claude").positions.isEmpty && hookStats("codex").positions.isEmpty
+            first.title = bothEmpty ? "注册 hook（开始使用）" : "重新注册 hook"
+            first.keyEquivalent = "\r"
+        }
+    }
+
+    @objc func pickScreen(_ sender: NSButton) {
+        let notched = NSScreen.screens.filter { notchMetrics($0) != nil }
+        guard sender.tag < notched.count else { return }
+        try? FileManager.default.createDirectory(atPath: StateDir, withIntermediateDirectories: true)
+        try? notched[sender.tag].localizedName.write(toFile: ScreenPrefFile, atomically: true, encoding: .utf8)
+        // 通知正在运行的显示程序重新布局
+        if let pid = displayPid() { kill(pid_t(pid), SIGUSR1) }
+        for b in sender.superview?.subviews.compactMap({ $0 as? NSButton }) ?? [] {
+            if b.action == #selector(pickScreen(_:)) { b.state = b.tag == sender.tag ? .on : .off }
+        }
+        refresh()
     }
 
     @objc func refreshAction() { refresh() }
@@ -1246,6 +1590,16 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
     @objc func reinstall() {
         for tool in ["claude", "codex"] {
             _ = installHooks(tool: tool, specs: tool == "claude" ? claudeHookSpecs : codexHookSpecs)
+        }
+        // 引导模式下注册完成：提示后把标题改回诊断，避免用户反复点
+        if guided {
+            let cs = hookStats("claude"), xs = hookStats("codex")
+            if (!cs.positions.isEmpty || !xs.positions.isEmpty) {
+                guided = false
+                window?.title = "AgentNotch 诊断"
+                hint.stringValue = "已注册 hook。Claude Code 直接可用；Codex 还需在 Codex 里输入 /hooks 信任带 AgentNotch 的条目。"
+                hint.textColor = .labelColor
+            }
         }
         refresh()
     }
@@ -1258,7 +1612,9 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
     @objc func restartDisplay() {
         if let pid = displayPid() { kill(pid_t(pid), SIGTERM) }
         try? FileManager.default.removeItem(atPath: PidFile)
-        ensureAppRunning()
+        // 重启时不等旧进程，直接拉起一个新的显示程序
+        ownerPid = 0
+        launchApp(at: Bundle.main.bundlePath)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in self?.refresh() }
     }
 
@@ -1293,6 +1649,14 @@ func runDoctorUI() -> Never {
 // MARK: - 入口
 
 let args = CommandLine.arguments
+if args.count >= 2 && args[1] == "--selftest" {
+    for sc in NSScreen.screens {
+        let m = notchMetrics(sc)
+        print("screen name=\(sc.localizedName) frame=\(sc.frame) notch=\(m.map { "\(Int($0.w))x\(Int($0.h))" } ?? "none") main=\(sc == NSScreen.main)")
+    }
+    print("target=\(targetNotchedScreen()?.localizedName ?? "NONE")")
+    exit(0)
+}
 if args.count >= 2 {
     switch args[1] {
     case "help", "-h", "--help": exit(runHelp())

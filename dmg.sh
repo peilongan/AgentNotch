@@ -32,7 +32,8 @@ AgentNotch 安装说明
 1. 把 AgentNotch 图标拖到右侧的 Applications（应用程序）文件夹。
    如果已装过旧版，直接覆盖即可。
 
-2. 首次使用需要在终端执行一次，注册状态 hook：
+2. 首次使用：直接打开 AgentNotch，它会弹出引导窗口，点「注册 hook」即可。
+   也可以手动在终端执行一次：
    /Applications/AgentNotch.app/Contents/MacOS/AgentNotch install
 
    Codex 用户还需要在 Codex 里输入 /hooks，信任带 AgentNotch 的条目，
