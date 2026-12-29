@@ -309,21 +309,25 @@ final class IslandView: NSView {
         switch tool { case "claude": return "Claude"; case "codex": return "Codex"; default: return tool }
     }
 
-    /// 鼠标悬浮时面板的尺寸（与当前是否悬浮无关）
-    var expandedSize: (CGFloat, CGFloat) {
+    /// 收起时的自然宽度：刘海 + 左右两侧文字 + 边距，不额外撑宽
+    var naturalWidth: CGFloat {
         let sum = summary
         let namesW = measure(sum.names).size().width
         let stateW = measure(stateLabel(sum.state), color: stateColor(sum.state)).size().width
-        let width = pad + dotGap + namesW + notchW + stateW + pad
-        return (max(width, 460), notchH + 16 + CGFloat(rows.count) * 24)
+        return pad + dotGap + namesW + notchW + stateW + pad
+    }
+
+    /// 鼠标悬浮时面板的尺寸（与当前是否悬浮无关）
+    var expandedSize: (CGFloat, CGFloat) {
+        (max(naturalWidth, 460), notchH + 16 + CGFloat(rows.count) * 24)
     }
 
     /// 面板需要的宽高；没有要显示的内容时就是刘海自身的尺寸
     var wantedSize: (CGFloat, CGFloat) {
         let sum = summary
         if sum.names.isEmpty && !hover { return (notchW, notchH) }
-        let (ew, eh) = expandedSize
-        return (hover ? ew : min(ew, 560), hover ? eh : notchH)
+        // 收起时只按文字实际宽度，不套用展开列表的最小宽度
+        return hover ? expandedSize : (min(naturalWidth, 560), notchH)
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -349,7 +353,10 @@ final class IslandView: NSView {
         if let r = r {
             pulse.isHidden = false
             pulse.path = CGPath(ellipseIn: CGRect(x: 0, y: 0, width: r.width, height: r.height), transform: nil)
-            pulse.frame = CGRect(x: r.minX, y: bounds.height - r.maxY, width: r.width, height: r.height)
+            // view 是 flipped；layer 是否翻转由 AppKit 决定，按实际情况换算 y
+            let flipped = layer?.isGeometryFlipped ?? false
+            pulse.frame = CGRect(x: r.minX, y: flipped ? r.minY : bounds.height - r.maxY,
+                                 width: r.width, height: r.height)
         } else {
             pulse.isHidden = true
         }
@@ -389,7 +396,8 @@ final class IslandView: NSView {
             let stateA = measure(stateLabel(sum.state), color: stateColor(sum.state))
             stateA.draw(at: CGPoint(x: w - pad - stateA.size().width, y: cy - stateA.size().height / 2))
         }
-        setPulse(pulseRect)
+        // 展开列表里每行都有自己的状态点，收起时才显示呼吸效果，避免两个点错位重叠
+        setPulse(hover ? nil : pulseRect)
 
         // 悬浮时向下展开：每个会话一行，同样是左名称、右状态
         guard hover else { return }
