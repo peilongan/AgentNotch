@@ -82,6 +82,34 @@ check("未知命令返回码 2 并打印帮助", subprocess.run([BIN, "bogus"], 
 check("install 遇到损坏的 JSON 不改动", broken_json_untouched())
 
 print("== 6. 刘海检测与屏幕选择")
+# display 命令：单刘海屏时列出并提示无需设置
+d = run("display")
+check("display 列出带刘海的屏", "[1]" in d and "当前显示" in d, d.strip().splitlines()[:2])
+# 多块屏（测试开关）：列表显示假屏、设置后当前显示标记切换
+FAKE = dict(ENV, AGENTNOTCH_FAKE_SCREENS="内屏,外屏", AGENTNOTCH_SCREEN_ALIAS="内屏=Built-in Retina Display,外屏=Built-in Retina Display")
+fr = lambda *a: subprocess.run([BIN, *a], env=FAKE, capture_output=True, text=True)
+d = fr("display").stdout
+check("多屏时列出两块", "[1] 内屏" in d and "[2] 外屏" in d, d.strip().splitlines()[:3])
+r = fr("display", "2")
+check("display 2 选中外屏", r.returncode == 0 and "外屏" in r.stdout and open(H + "/.local/state/agentnotch/screen.txt").read().strip() == "Built-in Retina Display", r.stdout.strip())
+d = fr("display").stdout
+check("外屏标为当前显示", "[2] 外屏" in d and "当前显示" in d.split("[2] 外屏")[1].splitlines()[0], d.strip().splitlines()[2])
+st2 = subprocess.run([BIN, "--selftest"], env=FAKE, capture_output=True, text=True).stdout
+check("界面目标跟随选择（外屏 → 真实屏名）", "target=Built-in Retina Display" in st2)
+r = fr("display", "auto")
+check("display auto 删除偏好", r.returncode == 0 and not os.path.exists(H + "/.local/state/agentnotch/screen.txt"))
+r = fr("display", "9")
+check("越界编号返回 2", r.returncode == 2 and "超出范围" in r.stdout)
+r = fr("display", "不存在")
+check("未知名称返回 2", r.returncode == 2 and "找不到" in r.stdout)
+r = fr("display", "main")
+check("display main 选主屏（内屏）", r.returncode == 0 and "内屏" in r.stdout)
+r = fr("display", "--json")
+check("display --json 输出结构", '"screens"' in r.stdout and '"selected"' in r.stdout)
+# --test-click：模拟点击屏幕行展开子菜单并选择外屏
+tc = subprocess.run([BIN, "--test-click"], env=ENV, capture_output=True, text=True)
+check("屏幕行点击展开子菜单并选中外屏", tc.returncode == 0 and "picked=外屏" in tc.stdout, tc.stdout.strip()[:120])
+
 # --selftest 输出每块屏的刘海几何与最终选择
 st = subprocess.run([BIN, "--selftest"], env=ENV, capture_output=True, text=True).stdout
 check("selftest 输出屏幕信息", "screen name=" in st and "target=" in st, st.strip().splitlines()[:2])

@@ -8,7 +8,8 @@ let Home = FileManager.default.homeDirectoryForCurrentUser.path
 let StateDir = Home + "/.local/state/agentnotch"
 let SessionsDir = StateDir + "/sessions"
 let PidFile = StateDir + "/app.pid"
-/// 用户在诊断窗口里选择的刘海所在屏幕（localizedName）。只有一块带刘海的屏时不需要它
+/// 用户选择的显示屏幕，内容是屏幕编号（1、2…）或 screen.txt 里保存的名称。
+/// 只有一块带刘海的屏时不需要它；可用 `AgentNotch display [目标]` 或诊断窗口设置。
 let ScreenPrefFile = StateDir + "/screen.txt"
 
 /// 某块屏的刘海几何；没有刘海或 macOS 没给出可用区域时返回 nil
@@ -19,17 +20,83 @@ func notchMetrics(_ screen: NSScreen) -> (w: CGFloat, h: CGFloat)? {
     return (right.minX - left.maxX, screen.safeAreaInsets.top)
 }
 
+/// 所有带刘海的屏，按系统顺序
+func notchedScreens() -> [NSScreen] {
+    NSScreen.screens.filter { notchMetrics($0) != nil }
+}
+
+/// 解析 `display` 命令的目标：编号（1 起）、名称（localizedName）、`main`/`primary`、`auto`/`reset`
+/// 返回 (屏幕, 错误信息)。成功时屏幕为 nil 表示恢复自动选择
+func resolveScreenTarget(_ arg: String) -> (screen: NSScreen?, error: String?) {
+    let notched = notchedScreens()
+    let a = arg.trimmingCharacters(in: .whitespacesAndNewlines)
+    if a.isEmpty || a == "auto" || a == "reset" || a == "默认" || a == "自动" { return (nil, nil) }
+    if a == "main" || a == "primary" || a == "主屏" {
+        if !FakeScreenNames.isEmpty {
+            let fn = FakeScreenNames[0]
+            return (NSScreen.screens.first { $0.localizedName == (screenAlias[fn] ?? fn) }, nil)
+        }
+        return (NSScreen.main.flatMap { notchMetrics($0) != nil ? $0 : nil }, nil)
+    }
+    // 测试模式下按假屏幕名称解析；别名表里没有对应真实屏幕的假名直接拒绝
+    if !FakeScreenNames.isEmpty {
+        let fakeName: String?
+        if let n = Int(a) {
+            guard n >= 1 && n <= FakeScreenNames.count else { return (nil, "屏幕编号超出范围：当前带刘海的屏共 \(FakeScreenNames.count) 块") }
+            fakeName = FakeScreenNames[n - 1]
+        } else if FakeScreenNames.contains(a) {
+            fakeName = a
+        } else {
+            fakeName = nil
+        }
+        if let fn = fakeName {
+            let realName = screenAlias[fn]
+            if realName == nil && !NSScreen.screens.contains(where: { $0.localizedName == fn }) {
+                return (nil, "测试模式下假屏幕「\(fn)」没有对应的真实屏幕别名（设置 AGENTNOTCH_SCREEN_ALIAS）")
+            }
+            return (NSScreen.screens.first { $0.localizedName == (realName ?? fn) }, nil)
+        }
+        return (nil, "找不到带刘海的屏幕「\(a)」；用 AgentNotch display 查看可用屏幕")
+    }
+    if let n = Int(a) {
+        guard n >= 1 && n <= notched.count else { return (nil, "屏幕编号超出范围：当前带刘海的屏共 \(notched.count) 块") }
+        return (notched[n - 1], nil)
+    }
+    if let hit = notched.first(where: { $0.localizedName == a }) { return (hit, nil) }
+    return (nil, "找不到带刘海的屏幕「\(a)」；用 AgentNotch display 查看可用屏幕")
+}
+
 /// 当前应该显示在哪块屏上：
-/// 1. 用户在诊断窗口里选过、且仍带刘海的屏
+/// 1. 用户在诊断窗口或 `AgentNotch display` 里选过、且仍带刘海的屏
 /// 2. 带刘海的主屏
 /// 3. 第一块带刘海的屏
 /// 都没有时返回 nil，调用方据此进入「无刘海」降级
 func targetNotchedScreen() -> NSScreen? {
-    let notched = NSScreen.screens.filter { notchMetrics($0) != nil }
+    let notched = notchedScreens()
     guard !notched.isEmpty else { return nil }
-    if let pref = (try? String(contentsOfFile: ScreenPrefFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines),
-       !pref.isEmpty, let hit = notched.first(where: { $0.localizedName == pref }) { return hit }
+    let pref = ((try? String(contentsOfFile: ScreenPrefFile, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let effective = screenAlias[pref] ?? pref
+    if !effective.isEmpty, notched.contains(where: { $0.localizedName == effective }) {
+        if effective == "main" || effective == "primary" { return NSScreen.main.flatMap { notchMetrics($0) != nil ? $0 : nil } ?? notched[0] }
+        if let hit = notched.first(where: { $0.localizedName == effective }) { return hit }
+    }
     return notched.first(where: { $0 == NSScreen.main }) ?? notched[0]
+}
+
+/// 保存屏幕选择：传入屏幕时写它的名称；nil 表示跟随主屏（删除偏好）。
+func saveScreenPref(_ screen: NSScreen?) {
+    try? FileManager.default.createDirectory(atPath: StateDir, withIntermediateDirectories: true)
+    if let sc = screen {
+        try? sc.localizedName.write(toFile: ScreenPrefFile, atomically: true, encoding: .utf8)
+    } else {
+        try? FileManager.default.removeItem(atPath: ScreenPrefFile)
+    }
+    notifyLayoutChange()
+}
+
+/// 通知正在运行的显示程序重新布局（没有运行时什么也不做）
+func notifyLayoutChange() {
+    if let pid = displayPid() { kill(pid_t(pid), SIGUSR1) }
 }
 
 struct Session: Codable {
@@ -220,6 +287,87 @@ func runStatus() -> Int32 {
             let age = Int(Date().timeIntervalSince1970 - s.t)
             print("\(s.tool)\t\(s.state)\t\(s.project)\tpid=\(s.pid) alive=\(processAlive(s.pid))\t\(age)s前\t\(s.detail.prefix(50))")
         }
+    }
+    return 0
+}
+
+/// `AgentNotch display [屏幕]`：查看或设置显示屏幕
+func runDisplay(_ arg: String?, json: Bool = false) -> Int32 {
+    let notched = notchedScreens()
+    let fake = !FakeScreenNames.isEmpty
+    if let arg = arg {
+        let (screen, err) = resolveScreenTarget(arg)
+        if let e = err { print("✗ \(e)"); return 2 }
+        if arg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || arg == "auto" || arg == "reset" || arg == "自动" || arg == "默认" {
+            saveScreenPref(nil)
+            print("已恢复自动选择（带刘海的主屏优先）")
+        } else {
+            saveScreenPref(screen)
+            let real = screen?.localizedName ?? ""
+            // 多个假名可能映射到同一真实屏：按参数形式还原显示名（编号 / 名称 / main）
+            var shown = real
+            if fake {
+                let a = arg.trimmingCharacters(in: .whitespacesAndNewlines)
+                if a == "main" || a == "primary" || a == "主屏" { shown = FakeScreenNames[0] }
+                else if FakeScreenNames.contains(a) { shown = a }
+                else if let n = Int(a), n >= 1, n <= FakeScreenNames.count { shown = FakeScreenNames[n - 1] }
+                else { shown = screenAlias[real] ?? real }
+            }
+            print("已设置显示屏幕：\(shown)")
+        }
+        if displayPid() == nil { print("（显示程序没有在运行，下次启动时生效）") }
+        return 0
+    }
+    let cur = targetNotchedScreen()
+    if fake {
+        // 测试模式下用假屏幕名称描述；当前选中项由别名映射推断
+        let names = FakeScreenNames
+        let pref = ((try? String(contentsOfFile: ScreenPrefFile, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let selMap: [String: String] = screenAlias.reduce(into: [:]) { d, kv in d[kv.value] = kv.key }
+        let selectedFake = names.first { $0 == pref || selMap[$0] == pref }
+        if json {
+            let arr: [[String: Any]] = names.enumerated().map { (i, n) in
+                ["index": i + 1, "name": n, "main": i == 0, "selected": n == selectedFake]
+            }
+            let obj: [String: Any] = ["screens": arr, "total": names.count, "selected": selectedFake ?? NSNull(), "displayRunning": displayPid() != nil]
+            if let d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .prettyPrinted]), let t = String(data: d, encoding: .utf8) { print(t) }
+            return 0
+        }
+        print("带刘海的屏幕 \(names.count) 块：")
+        for (i, n) in names.enumerated() {
+            let tags = [i == 0 ? "主屏" : "", n == selectedFake ? "当前显示" : ""].filter { !$0.isEmpty }
+            print("  [\(i + 1)] \(n)" + (tags.isEmpty ? "" : "  ← \(tags.joined(separator: " · "))"))
+        }
+        print("设置：AgentNotch display <编号|名称|main|auto>   例：AgentNotch display 2")
+        return 0
+    }
+    if json {
+        let arr: [[String: Any]] = notched.enumerated().map { (i, sc) in
+            let m = notchMetrics(sc)!
+            return ["index": i + 1, "name": sc.localizedName, "width": Int(m.w), "height": Int(m.h),
+                    "main": sc == NSScreen.main, "selected": sc == cur]
+        }
+        let obj: [String: Any] = ["screens": arr, "total": NSScreen.screens.count,
+                                  "selected": cur?.localizedName ?? NSNull(),
+                                  "displayRunning": displayPid() != nil]
+        if let d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .prettyPrinted]),
+           let t = String(data: d, encoding: .utf8) { print(t) }
+        return 0
+    }
+    if notched.isEmpty {
+        print("未检测到带刘海的屏幕（共 \(NSScreen.screens.count) 块），面板不会显示，改用菜单栏图标")
+        return 1
+    }
+    print("带刘海的屏幕 \(notched.count) 块：")
+    for (i, sc) in notched.enumerated() {
+        let m = notchMetrics(sc)!
+        let tags = [sc == NSScreen.main ? "主屏" : "", sc == cur ? "当前显示" : ""].filter { !$0.isEmpty }
+        print("  [\(i + 1)] \(sc.localizedName)  \(Int(m.w))×\(Int(m.h))pt  \(sc.frame.width == 0 ? "" : "\(Int(sc.frame.width))×\(Int(sc.frame.height))")" + (tags.isEmpty ? "" : "  ← \(tags.joined(separator: " · "))"))
+    }
+    if notched.count == 1 {
+        print("只有一块带刘海的屏幕，无需设置。")
+    } else {
+        print("设置：AgentNotch display <编号|名称|main|auto>   例：AgentNotch display 2")
     }
     return 0
 }
@@ -502,7 +650,9 @@ final class IslandView: NSView {
     /// 当前选中的是哪块屏，以及全部带刘海的屏；多块带刘海的屏时在悬浮列表底部提供切换
     var currentScreenName: String = ""
     var notchedScreenNames: [String] = []
-    var onSwitchScreen: ((String) -> Void)?
+    var onPickScreen: ((String) -> Void)? // "" 表示跟随主屏
+    var screenMenuOpen = false { didSet { needsDisplay = true } }
+    var screenMenuFrames: [String: CGRect] = [:]
     /// 无刘海的 Mac 上不使用刘海面板，改为菜单栏图标 + 状态文字
     var fallbackMode = false
     var pulse = CAShapeLayer()
@@ -602,7 +752,7 @@ final class IslandView: NSView {
     }
 
     /// 悬浮列表底部额外行的高度：诊断入口，以及多块刘海屏时的屏幕切换行
-    var extraRowsH: CGFloat { 28 + (notchedScreenNames.count > 1 ? 28 : 0) }
+    var extraRowsH: CGFloat { 28 + (notchedScreenNames.count > 1 ? 28 : 0) + (screenMenuOpen ? 22 * CGFloat(notchedScreenNames.count + 1) + 8 : 0) }
 
     /// 鼠标悬浮时面板的尺寸（与当前是否悬浮无关）
     var expandedSize: (CGFloat, CGFloat) {
@@ -626,10 +776,24 @@ final class IslandView: NSView {
         onExit?()
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func mouseDown(with event: NSEvent) {
-        let p = convert(event.locationInWindow, from: nil)
+        handleClick(convert(event.locationInWindow, from: nil))
+    }
+
+    /// 悬浮列表里的点击：诊断入口、屏幕选择子菜单、会话行
+    func handleClick(_ p: CGPoint) {
         if let r = actionFrame, r.contains(p) { onDoctor?(); return }
-        if let r = screenRowFrame, r.contains(p) { onSwitchScreen?(""); return }
+        if screenMenuOpen {
+            if let hit = screenMenuFrames.first(where: { $0.value.contains(p) }) {
+                screenMenuOpen = false
+                onPickScreen?(hit.key)
+                return
+            }
+            if let r = screenRowFrame, r.contains(p) { screenMenuOpen = false; onResize?(); return }
+        }
+        if let r = screenRowFrame, r.contains(p) { screenMenuOpen.toggle(); onResize?(); return }
         for (i, r) in rowFrames where r.contains(p) {
             let rows = self.rows
             if i < rows.count { onSelect?(rows[i]) }
@@ -658,6 +822,7 @@ final class IslandView: NSView {
         rowFrames.removeAll()
         actionFrame = nil
         screenRowFrame = nil
+        screenMenuFrames.removeAll()
         let sum = summary
         if sum.names.isEmpty && !hover { setPulse(nil); return }
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -750,14 +915,32 @@ final class IslandView: NSView {
         let chevA = measure("›", color: gray, weight: .regular)
         chevA.draw(at: CGPoint(x: action.maxX - 14, y: action.minY + 3))
 
-        // 多块带刘海的屏时，提供屏幕切换行「显示屏幕：<当前> ›」
+        // 多块带刘海的屏时，提供屏幕选择行「显示屏幕：<当前> ▾」，点开列出所有带刘海的屏
         if notchedScreenNames.count > 1 {
             let row = CGRect(x: 10, y: y + 28, width: w - 20, height: 22)
             screenRowFrame = row
             NSColor.white.withAlphaComponent(0.07).setFill()
             NSBezierPath(roundedRect: row, xRadius: 6, yRadius: 6).fill()
-            let screenA = measure("显示屏幕：\(currentScreenName) ›", color: gray, weight: .regular)
+            let curLabel = currentScreenName.isEmpty ? "跟随主屏" : currentScreenName
+            let screenA = measure("显示屏幕：\(curLabel) \(screenMenuOpen ? "▴" : "▾")", color: gray, weight: .regular)
             screenA.draw(at: CGPoint(x: row.minX + 10, y: row.minY + 3))
+
+            if screenMenuOpen {
+                var oy = row.maxY + 4
+                for name in notchedScreenNames + [""] {
+                    let r = CGRect(x: 18, y: oy, width: w - 36, height: 22)
+                    screenMenuFrames[name] = r
+                    let selected = name == currentScreenName
+                    if selected {
+                        NSColor.white.withAlphaComponent(0.12).setFill()
+                        NSBezierPath(roundedRect: r, xRadius: 6, yRadius: 6).fill()
+                    }
+                    let title = name.isEmpty ? "跟随主屏（自动）" : name
+                    let a = measure((selected ? "✓ " : "   ") + title, color: selected ? .white : gray, weight: .regular)
+                    a.draw(at: CGPoint(x: r.minX + 12, y: r.minY + 3))
+                    oy += 22
+                }
+            }
         }
     }
 }
@@ -779,6 +962,16 @@ var pendingSetupGuide = setupGuideWanted(claude: hookStats("claude").positions, 
 let ForceFallback = ProcessInfo.processInfo.environment["AGENTNOTCH_FORCE_FALLBACK"] == "1"
 let FakeScreenNames: [String] = (ProcessInfo.processInfo.environment["AGENTNOTCH_FAKE_SCREENS"] ?? "")
     .split(separator: ",").map(String.init)
+/// 测试用：把 screen.txt 里的名称映射到假屏幕名称，验证多屏选择逻辑
+let screenAlias: [String: String] = {
+    guard let raw = ProcessInfo.processInfo.environment["AGENTNOTCH_SCREEN_ALIAS"], !raw.isEmpty else { return [:] }
+    var m: [String: String] = [:]
+    for pair in raw.split(separator: ",") {
+        let kv = pair.split(separator: "=", maxSplits: 1).map(String.init)
+        if kv.count == 2 { m[kv[0]] = kv[1]; if kv[0] != kv[1] { m[kv[1]] = kv[0] } }
+    }
+    return m
+}()
 
 // MARK: - 面板与应用
 
@@ -791,7 +984,11 @@ final class IslandPanel: NSPanel {
 var ownerPid = 0
 
 func cleanupPidFile() {
-    if ownerPid != 0, ownerPid == displayPid() { try? FileManager.default.removeItem(atPath: PidFile) }
+    // 退出时不再要求进程名以 AgentNotch 结尾：旧版本覆盖后 path 可能已更新，同名进程就够了
+    let txt = (try? String(contentsOfFile: PidFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+    if ownerPid != 0, Int(txt ?? "") == ownerPid, procPath(ownerPid)?.hasSuffix("AgentNotch") == true {
+        try? FileManager.default.removeItem(atPath: PidFile)
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -827,9 +1024,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.isMovable = false
         panel.isMovableByWindowBackground = false
         panel.becomesKeyOnlyIfNeeded = true
+        // 悬浮列表里的点击需要送达这个不激活的面板（勾选屏幕、点会话行、打开诊断）
+        panel.ignoresMouseEvents = false
+        panel.acceptsMouseMovedEvents = true
         panel.contentView = view
         panel.alphaValue = 1
-        view.onSwitchScreen = { [weak self] _ in self?.cycleScreen() }
+        view.onPickScreen = { [weak self] name in self?.setScreen(name) }
         setupMenuBar()
         layout(animate: false)
         applyMode()
@@ -890,6 +1090,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var statusBar: NSStatusItem?
 
     func setupMenuBar() {
+        if ProcessInfo.processInfo.environment["AGENTNOTCH_NO_MENUBAR"] == "1" { return }
         statusBar = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         guard let button = statusBar?.button else { return }
         button.image = NSImage(systemSymbolName: "bolt.fill", accessibilityDescription: "AgentNotch")
@@ -913,7 +1114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func menuBarTapped() {
-        guard let item = statusBar, let button = item.button else { return }
+        guard let item = statusBar, item.button != nil else { return }
         if view.fallbackMode && view.rows.isEmpty {
             // 无刘海模式没有任务时，点图标直接进诊断窗口
             DoctorWindowController.shared.show()
@@ -964,14 +1165,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func cycleScreen() {
-        guard view.notchedScreenNames.count > 1 else { return }
-        if let cur = view.notchedScreenNames.firstIndex(of: view.currentScreenName) {
-            let next = view.notchedScreenNames[(cur + 1) % view.notchedScreenNames.count]
-            try? FileManager.default.createDirectory(atPath: StateDir, withIntermediateDirectories: true)
-            try? next.write(toFile: ScreenPrefFile, atomically: true, encoding: .utf8)
-            layout(animate: false)
+    /// 用户的选择（与当前使用的屏幕分开）：为空表示跟随主屏
+    func savedScreenName() -> String {
+        let pref = ((try? String(contentsOfFile: ScreenPrefFile, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return screenAlias[pref] ?? pref
+    }
+
+    /// 悬浮列表菜单里选中某项："" 表示跟随主屏（删除偏好），其他值是屏幕名称
+    func setScreen(_ name: String) {
+        if name.isEmpty {
+            saveScreenPref(nil)
+        } else if let sc = notchedScreens().first(where: { $0.localizedName == name }) {
+            saveScreenPref(sc)
         }
+        layout(animate: false)
     }
 
     func startWatching() {
@@ -999,7 +1206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         view.fallbackMode = false
-        view.currentScreenName = screen.localizedName
+        view.currentScreenName = savedScreenName()
         view.notchW = m.w
         view.notchH = m.h
         let f = screen.frame
@@ -1390,6 +1597,7 @@ func runHelp() -> Int32 {
       AgentNotch doctor                      输出诊断报告（检查 hook、信任状态、刘海几何）
       AgentNotch doctor --ui                 打开诊断窗口，可查看结果并点按钮修复
       AgentNotch screens                    输出屏幕与刘海尺寸（排查用）
+      AgentNotch display [编号|名称|main|auto]  查看/设置显示在哪个带刘海的屏上（多屏用）
     """)
     return 0
 }
@@ -1536,6 +1744,7 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
             label.autoresizingMask = [.width, .minYMargin]
             content.addSubview(label)
             let current = targetNotchedScreen()?.localizedName ?? ""
+            let pref = ((try? String(contentsOfFile: ScreenPrefFile, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             for (i, sc) in notched.enumerated() {
                 let b = NSButton(radioButtonWithTitle: sc.localizedName, target: self, action: #selector(pickScreen(_:)))
                 b.font = .systemFont(ofSize: 11)
@@ -1545,6 +1754,13 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
                 b.autoresizingMask = [.width, .minYMargin]
                 content.addSubview(b)
             }
+            let auto = NSButton(radioButtonWithTitle: "跟随主屏", target: self, action: #selector(pickScreen(_:)))
+            auto.font = .systemFont(ofSize: 11)
+            auto.tag = -1
+            auto.state = pref.isEmpty ? .on : .off
+            auto.frame = NSRect(x: 118, y: 96, width: 172, height: 18)
+            auto.autoresizingMask = [.width, .minYMargin]
+            content.addSubview(auto)
         }
         window = w
         refresh()
@@ -1572,15 +1788,18 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
         }
     }
 
+    /// 屏幕单选：tag >= 0 选对应屏幕；tag == -1 表示跟随主屏（删除偏好）
     @objc func pickScreen(_ sender: NSButton) {
-        let notched = NSScreen.screens.filter { notchMetrics($0) != nil }
-        guard sender.tag < notched.count else { return }
-        try? FileManager.default.createDirectory(atPath: StateDir, withIntermediateDirectories: true)
-        try? notched[sender.tag].localizedName.write(toFile: ScreenPrefFile, atomically: true, encoding: .utf8)
-        // 通知正在运行的显示程序重新布局
-        if let pid = displayPid() { kill(pid_t(pid), SIGUSR1) }
-        for b in sender.superview?.subviews.compactMap({ $0 as? NSButton }) ?? [] {
-            if b.action == #selector(pickScreen(_:)) { b.state = b.tag == sender.tag ? .on : .off }
+        let notched = notchedScreens()
+        if sender.tag < 0 {
+            saveScreenPref(nil)
+        } else {
+            guard sender.tag < notched.count else { return }
+            saveScreenPref(notched[sender.tag])
+        }
+        let buttons = sender.superview?.subviews.compactMap { $0 as? NSButton } ?? []
+        for b in buttons where b.action == #selector(pickScreen(_:)) {
+            b.state = b.tag == sender.tag ? .on : .off
         }
         refresh()
     }
@@ -1646,13 +1865,50 @@ func runDoctorUI() -> Never {
     exit(0)
 }
 
+/// 内部测试命令（--test-click）：构造 IslandView，模拟点击「显示屏幕」行展开子菜单，再选择第二块屏
+func runClickTest() -> Int32 {
+    let v = IslandView(frame: NSRect(x: 0, y: 0, width: 460, height: 128))
+    v.notchedScreenNames = ["内屏", "外屏"]
+    v.currentScreenName = ""
+    var picked: String?
+    v.onPickScreen = { picked = $0 }
+    let ctx = CGContext(data: nil, width: 460, height: 128, bitsPerComponent: 8, bytesPerRow: 0,
+                        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    func drawOnce() {
+        let h = v.expandedSize.1
+        v.setFrameSize(NSSize(width: 460, height: h))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+        v.draw(v.bounds)
+        NSGraphicsContext.restoreGraphicsState()
+    }
+    v.hover = true
+    drawOnce()
+    guard let row = v.screenRowFrame else { print("FAIL 没有屏幕行"); return 1 }
+    v.handleClick(CGPoint(x: row.midX, y: row.midY))
+    let h1 = v.expandedSize.1
+    drawOnce()
+    let keys = v.screenMenuFrames.keys.sorted()
+    guard let r = v.screenMenuFrames["外屏"] else { print("FAIL 子菜单缺少外屏：\(keys)"); return 1 }
+    v.handleClick(CGPoint(x: r.midX, y: r.midY))
+    print("row=\(row) menuOpenAfterFirstClick=\(keys.count > 0) expandedH=\(h1) submenu=\(keys) picked=\(picked ?? "nil")")
+    return picked == "外屏" ? 0 : 1
+}
+
 // MARK: - 入口
 
 let args = CommandLine.arguments
+if args.count >= 2 && args[1] == "--test-click" {
+    exit(runClickTest())
+}
 if args.count >= 2 && args[1] == "--selftest" {
     for sc in NSScreen.screens {
         let m = notchMetrics(sc)
         print("screen name=\(sc.localizedName) frame=\(sc.frame) notch=\(m.map { "\(Int($0.w))x\(Int($0.h))" } ?? "none") main=\(sc == NSScreen.main)")
+    }
+    if args.count >= 3, args[2] == "--resolve" {
+        let (sc, err) = resolveScreenTarget(args.count >= 4 ? args[3] : "")
+        print("resolve \(args.count >= 4 ? args[3] : "") => \(sc?.localizedName ?? "NONE") err=\(err ?? "none")")
     }
     print("target=\(targetNotchedScreen()?.localizedName ?? "NONE")")
     exit(0)
@@ -1681,6 +1937,11 @@ if args.count >= 2 {
         if args.contains("--ui") { runDoctorUI() }
         exit(runDoctorCLI())
     case "screens": exit(runScreens())
+    case "display":
+        let rest = Array(args.dropFirst(2))
+        let json = rest.contains("--json")
+        let target = rest.first { !$0.hasPrefix("--") }
+        exit(runDisplay(target, json: json))
     case "stat": exit(runStat())
     default:
         print("未知命令：\(args[1])\n")
