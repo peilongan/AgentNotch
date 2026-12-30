@@ -1742,8 +1742,10 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
         tabs.frame = NSRect(x: 18, y: H - 96, width: 220, height: 24)
         tabs.selectedSegment = guided ? 0 : 1
         tabs.autoresizingMask = [.width, .minYMargin]
-        content.addSubview(header); content.addSubview(hint); content.addSubview(tabs)
+        content.addSubview(header); content.addSubview(hint)
         content.addSubview(diagView); content.addSubview(actionsView)
+        // 分页控件必须在两个容器之上：容器覆盖整个内容区，否则会挡住点击导致切不了页
+        content.addSubview(tabs)
         buildDiagnosticsView(width: W, height: H)
         buildActionsView(width: W, height: H)
         window = w
@@ -1769,7 +1771,8 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
     // MARK: 诊断页
 
     private func buildDiagnosticsView(width W: CGFloat, height H: CGFloat) {
-        diagView.frame = NSRect(x: 0, y: 0, width: W, height: H)
+        // 只占分页控件下方的内容区，避免拦住顶部 header / 分段控件的点击
+        diagView.frame = NSRect(x: 0, y: 0, width: W, height: H - 108)
         diagView.autoresizingMask = [.width, .height]
         scroll = NSScrollView(frame: NSRect(x: 18, y: 170, width: W - 36, height: H - 292))
         scroll.hasVerticalScroller = true
@@ -1868,7 +1871,7 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
 
     private func buildActionsView(width W: CGFloat, height H: CGFloat) {
         let v = actionsView
-        v.frame = NSRect(x: 0, y: 0, width: W, height: H)
+        v.frame = NSRect(x: 0, y: 0, width: W, height: H - 108)
         v.autoresizingMask = [.width, .height]
         let left: CGFloat = 18, cw = W - 36
         let bw = (cw - 3 * 8) / 4
@@ -2048,6 +2051,22 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
     func testOutput() -> String { outputView?.string ?? "" }
     func testOK() -> Bool { !busy && testOutput().contains("AgentNotch") }
 
+    /// 分页控件所在位置必须真的能被点中（曾经被覆盖整个内容区的容器视图挡住）
+    func testTabHit() -> Bool {
+        guard let content = window?.contentView else { return false }
+        let p = NSPoint(x: tabs.frame.minX + 40, y: tabs.frame.midY)
+        guard let hit = content.hitTest(p) else { return false }
+        return hit === tabs || hit.isDescendant(of: tabs)
+    }
+
+    /// 模拟点「诊断」再点回「操作」，两页的可见状态要跟着变
+    func testSwitch() -> Bool {
+        tabs.selectedSegment = 0; switchTab(tabs)
+        let toDiag = !diagView.isHidden && actionsView.isHidden
+        tabs.selectedSegment = 1; switchTab(tabs)
+        return toDiag && diagView.isHidden && !actionsView.isHidden
+    }
+
     @objc func hookInfo() {
         appendOutput("\n$ AgentNotch hook <claude|codex>\n由 Claude Code / Codex 的 hook 调用，从标准输入读取事件 JSON 并更新状态，不能在界面里手动执行。\n")
     }
@@ -2210,11 +2229,14 @@ func runActionsTest() -> Int32 {
 func runUITest() -> Never {
     let c = DoctorWindowController.shared
     c.show()
+    let hit = c.testTabHit(), switched = c.testSwitch()
     c.testClickHelp()
     DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+        print("tabHit=\(hit) switch=\(switched)")
         print("output=\(c.testOutput().prefix(120))")
-        print(c.testOK() ? "UI OK" : "UI FAILED")
-        exit(c.testOK() ? 0 : 1)
+        let ok = hit && switched && c.testOK()
+        print(ok ? "UI OK" : "UI FAILED")
+        exit(ok ? 0 : 1)
     }
     NSApplication.shared.run()
     exit(1)
