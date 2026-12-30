@@ -496,7 +496,7 @@ func collectChecks() -> [Check] {
                          level: notched.count > 1 ? .warn : .ok))
     } else {
         out.append(Check(title: "刘海与屏幕",
-                         detail: "\(os) · 未检测到带刘海的屏幕，面板不会显示（状态统计与诊断仍可通过命令行使用）",
+                         detail: "\(os) · 未检测到带刘海的屏幕，面板不会显示（状态统计与诊断仍可在操作页面或命令行使用）",
                          level: .fail))
     }
 
@@ -581,10 +581,10 @@ func doctorText(_ checks: [Check] = collectChecks()) -> String {
     }
     if checks.contains(where: { $0.title == "Claude Code hook" && $0.level != .ok })
         || checks.contains(where: { $0.title == "Codex hook" && $0.level != .ok }) {
-        tips.append("运行 AgentNotch install 重新注册 hook")
+        tips.append("在「操作」页点「注册 hook」，或运行 AgentNotch install 重新注册")
     }
     if checks.contains(where: { $0.title == "刘海与屏幕" && $0.level == .fail }) {
-        tips.append("当前没有带刘海的屏幕，本程序不会显示面板；状态统计和诊断仍可用命令行")
+        tips.append("当前没有带刘海的屏幕，本程序不会显示面板；状态统计和诊断仍可在操作页面或命令行使用")
     }
     if bad.isEmpty {
         lines.append("全部正常。让 Claude Code 或 Codex 跑一个任务，看刘海是否出现状态。")
@@ -905,12 +905,12 @@ final class IslandView: NSView {
             }
         }
 
-        // 底部固定的「诊断与设置」入口
+        // 底部固定的「操作与诊断」入口
         let action = CGRect(x: 10, y: y + 4, width: w - 20, height: 22)
         actionFrame = action
         NSColor.white.withAlphaComponent(0.07).setFill()
         NSBezierPath(roundedRect: action, xRadius: 6, yRadius: 6).fill()
-        let actionA = measure("诊断与设置…", color: gray, weight: .regular)
+        let actionA = measure("操作与诊断…", color: gray, weight: .regular)
         actionA.draw(at: CGPoint(x: action.minX + 10, y: action.minY + 3))
         let chevA = measure("›", color: gray, weight: .regular)
         chevA.draw(at: CGPoint(x: action.maxX - 14, y: action.minY + 3))
@@ -1131,7 +1131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(mi)
         }
         if !view.rows.isEmpty { menu.addItem(.separator()) }
-        let doc = NSMenuItem(title: "诊断与设置…", action: #selector(openDoctorFromMenu), keyEquivalent: "")
+        let doc = NSMenuItem(title: "操作与诊断…", action: #selector(openDoctorFromMenu), keyEquivalent: "")
         doc.target = self
         menu.addItem(doc)
         item.menu = menu
@@ -1595,16 +1595,34 @@ func runHelp() -> Int32 {
       AgentNotch stat                       显示显示程序的内存与 CPU 占用
       AgentNotch reset                       清空所有会话状态
       AgentNotch doctor                      输出诊断报告（检查 hook、信任状态、刘海几何）
-      AgentNotch doctor --ui                 打开诊断窗口，可查看结果并点按钮修复
+      AgentNotch doctor --ui                 打开操作与诊断窗口（「操作」页可点按执行全部命令）
       AgentNotch screens                    输出屏幕与刘海尺寸（排查用）
       AgentNotch display [编号|名称|main|auto]  查看/设置显示在哪个带刘海的屏上（多屏用）
+
+    以上命令都可以在「操作」页里点按执行：AgentNotch doctor --ui，或点刘海列表底部的「操作与诊断…」。
     """)
     return 0
 }
 
-// MARK: - 诊断窗口（GUI 页面，与 doctor 命令共用同一套检查逻辑）
+// MARK: - 操作与诊断窗口（GUI 页面，与命令行共用同一套实现）
 
 private var doctorStandalone = false
+
+/// 操作页面里的按钮：cliArgs 就是它等价的命令行参数
+final class ActionButton: NSButton {
+    var cliArgs: [String] = []
+    var destructive = false       // 执行前二次确认
+    var scopeSensitive = false    // 受「install / uninstall 作用范围」选择影响
+    var dynamicScreen = false     // 参数取「显示屏幕」下拉框里选中的名字
+}
+
+/// 操作页面覆盖的全部命令；--test-actions 会校验它包含 help 里的每一条
+func cliActionCommands() -> [[String]] {
+    [["help"], ["install"], ["install", "claude"], ["install", "codex"],
+     ["uninstall"], ["uninstall", "claude"], ["uninstall", "codex"],
+     ["status"], ["stat"], ["reset"], ["doctor"], ["screens"],
+     ["display"], ["display", "--json"], ["display", "auto"], ["display", "main"]]
+}
 
 final class DoctorRowView: NSView {
     override var isFlipped: Bool { true }
@@ -1654,9 +1672,23 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
     /// 首次运行引导：标题和提示不同，只保留「注册 hook」「刷新」等关键动作
     private var guided = false
 
-    func show() {
+    // 分页：「诊断」是原来的检查列表与修复按钮；「操作」把所有命令行操作做成按钮
+    private var tabs: NSSegmentedControl!
+    private var diagView = NSView()
+    private var actionsView = NSView()
+    private var scopePopup: NSPopUpButton!
+    private var screenPopup: NSPopUpButton!
+    private var applyScreenButton: ActionButton!
+    private var outputView: NSTextView!
+    private var statusLabel: NSTextField!
+    private var cliButtons: [ActionButton] = []
+    private var busy = false
+
+    /// 界面入口（菜单栏、刘海列表）默认打开「操作」页；`doctor --ui` 指定 diagnostics 打开「诊断」页
+    func show(diagnostics: Bool = false) {
         guided = false
         present()
+        if diagnostics { tabs.selectedSegment = 0; applyTab() }
     }
 
     /// 首次运行 / 未注册 hook 时的引导窗口：和诊断窗口是同一个，只是标题与提示更有指向性
@@ -1671,25 +1703,24 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
                 w.title = "AgentNotch 开始使用"
                 hint.stringValue = "还没注册 hook：点「注册 hook」写入 Claude Code / Codex 配置，然后让它们跑一个任务。"
                 hint.textColor = .labelColor
+                tabs.selectedSegment = 0; applyTab()
                 if !w.isVisible { w.makeKeyAndOrderFront(nil) }
                 NSApp.activate(ignoringOtherApps: true)
                 refresh()
                 return
             }
-            if w.isVisible {
-                w.title = "AgentNotch 诊断"
-                hint.stringValue = "检查 hook 注册、Codex 信任、刘海几何与显示程序状态；异常时可用下方按钮处理"
-                hint.textColor = .secondaryLabelColor
-                w.makeKeyAndOrderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
-                refresh()
-                return
-            }
+            w.title = "AgentNotch 操作与诊断"
+            hint.stringValue = "所有命令行操作都在「操作」页；「诊断」页可查看检查结果并点按钮修复"
+            hint.textColor = .secondaryLabelColor
+            w.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            refresh()
+            return
         }
-        let W: CGFloat = 660, H: CGFloat = 560
+        let W: CGFloat = 720, H: CGFloat = 640
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: W, height: H),
                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        w.title = guided ? "AgentNotch 开始使用" : "AgentNotch 诊断"
+        w.title = guided ? "AgentNotch 开始使用" : "AgentNotch 操作与诊断"
         w.isReleasedWhenClosed = false
         w.delegate = self
         w.center()
@@ -1701,25 +1732,58 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
         header.autoresizingMask = [.width, .minYMargin]
         hint = NSTextField(labelWithString: guided
             ? "还没注册 hook：点「注册 hook」写入 Claude Code / Codex 配置，然后让它们跑一个任务。"
-            : "检查 hook 注册、Codex 信任、刘海几何与显示程序状态；异常时可用下方按钮处理")
+            : "所有命令行操作都在「操作」页；「诊断」页可查看检查结果并点按钮修复")
         hint.font = .systemFont(ofSize: 11)
         hint.textColor = guided ? .labelColor : .secondaryLabelColor
         hint.frame = NSRect(x: 18, y: H - 66, width: W - 36, height: 16)
         hint.autoresizingMask = [.width, .minYMargin]
+        tabs = NSSegmentedControl(labels: ["诊断", "操作"], trackingMode: .selectOne,
+                                  target: self, action: #selector(switchTab(_:)))
+        tabs.frame = NSRect(x: 18, y: H - 96, width: 220, height: 24)
+        tabs.selectedSegment = guided ? 0 : 1
+        tabs.autoresizingMask = [.width, .minYMargin]
+        content.addSubview(header); content.addSubview(hint); content.addSubview(tabs)
+        content.addSubview(diagView); content.addSubview(actionsView)
+        buildDiagnosticsView(width: W, height: H)
+        buildActionsView(width: W, height: H)
+        window = w
+        applyTab()
+        refresh()
+        if NSApp.activationPolicy() == .accessory {
+            restoreAccessory = true
+            NSApp.setActivationPolicy(.regular)
+        }
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
 
-        scroll = NSScrollView(frame: NSRect(x: 18, y: 100, width: W - 36, height: H - 176))
+    @objc func switchTab(_ sender: NSSegmentedControl) { applyTab() }
+
+    private func applyTab() {
+        let ops = tabs.selectedSegment == 1
+        diagView.isHidden = ops
+        actionsView.isHidden = !ops
+        if !ops { refresh() }
+    }
+
+    // MARK: 诊断页
+
+    private func buildDiagnosticsView(width W: CGFloat, height H: CGFloat) {
+        diagView.frame = NSRect(x: 0, y: 0, width: W, height: H)
+        diagView.autoresizingMask = [.width, .height]
+        scroll = NSScrollView(frame: NSRect(x: 18, y: 170, width: W - 36, height: H - 292))
         scroll.hasVerticalScroller = true
         scroll.borderType = .noBorder
         scroll.drawsBackground = false
         scroll.autoresizingMask = [.width, .height]
         scroll.documentView = list
-        content.addSubview(header); content.addSubview(hint); content.addSubview(scroll)
+        diagView.addSubview(scroll)
 
         let rows: [[(String, Selector)]] = [
             [("刷新", #selector(refreshAction)), ("重新注册 hook", #selector(reinstall)),
              ("清空状态", #selector(clearState)), ("重启显示程序", #selector(restartDisplay))],
             [("打开状态目录", #selector(openStateDir)), ("复制诊断报告", #selector(copyReport)),
-             ("复制 /hooks 指引", #selector(copyGuide))]
+             ("复制 /hooks 指引", #selector(copyGuide)), ("打开操作页", #selector(showOperationsTab))]
         ]
         actionButtons = []
         for (r, row) in rows.enumerated() {
@@ -1730,19 +1794,14 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
                 b.font = .systemFont(ofSize: 11)
                 b.frame = NSRect(x: 18 + CGFloat(i) * (bw + 8), y: 52 - CGFloat(r) * 34, width: bw, height: 28)
                 b.autoresizingMask = [.width, .minYMargin]
-                content.addSubview(b)
+                diagView.addSubview(b)
                 actionButtons.append(b)
             }
         }
         // 多块带刘海的屏幕时，在按钮区上方加一行屏幕切换
-        let notched = NSScreen.screens.filter { notchMetrics($0) != nil }
+        let notched = notchedScreens()
         if notched.count > 1 {
-            let label = NSTextField(labelWithString: "刘海显示屏幕：")
-            label.font = .systemFont(ofSize: 11)
-            label.textColor = .secondaryLabelColor
-            label.frame = NSRect(x: 18, y: 118, width: 96, height: 18)
-            label.autoresizingMask = [.width, .minYMargin]
-            content.addSubview(label)
+            label("刘海显示屏幕：", NSRect(x: 18, y: 140, width: 96, height: 18), in: diagView)
             let current = targetNotchedScreen()?.localizedName ?? ""
             let pref = ((try? String(contentsOfFile: ScreenPrefFile, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             for (i, sc) in notched.enumerated() {
@@ -1750,26 +1809,145 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
                 b.font = .systemFont(ofSize: 11)
                 b.tag = i
                 b.state = sc.localizedName == current ? .on : .off
-                b.frame = NSRect(x: 118 + CGFloat(i) * 180, y: 116, width: 172, height: 18)
+                b.frame = NSRect(x: 118 + CGFloat(i) * 180, y: 138, width: 172, height: 18)
                 b.autoresizingMask = [.width, .minYMargin]
-                content.addSubview(b)
+                diagView.addSubview(b)
             }
             let auto = NSButton(radioButtonWithTitle: "跟随主屏", target: self, action: #selector(pickScreen(_:)))
             auto.font = .systemFont(ofSize: 11)
             auto.tag = -1
             auto.state = pref.isEmpty ? .on : .off
-            auto.frame = NSRect(x: 118, y: 96, width: 172, height: 18)
+            auto.frame = NSRect(x: 118, y: 118, width: 172, height: 18)
             auto.autoresizingMask = [.width, .minYMargin]
-            content.addSubview(auto)
+            diagView.addSubview(auto)
         }
-        window = w
-        refresh()
-        if NSApp.activationPolicy() == .accessory {
-            restoreAccessory = true
-            NSApp.setActivationPolicy(.regular)
+    }
+
+    // MARK: 操作页
+
+    @discardableResult
+    private func label(_ text: String, _ frame: NSRect, size: CGFloat = 11,
+                       color: NSColor = .secondaryLabelColor, bold: Bool = false, in v: NSView) -> NSTextField {
+        let f = NSTextField(labelWithString: text)
+        f.font = bold ? .systemFont(ofSize: size, weight: .semibold) : .systemFont(ofSize: size)
+        f.textColor = color
+        f.frame = frame
+        f.autoresizingMask = [.width, .minYMargin]
+        v.addSubview(f)
+        return f
+    }
+
+    private func plainButton(_ title: String, _ frame: NSRect, _ sel: Selector, in v: NSView) {
+        let b = NSButton(title: title, target: self, action: sel)
+        b.bezelStyle = .rounded
+        b.font = .systemFont(ofSize: 11)
+        b.frame = frame
+        b.autoresizingMask = [.width, .minYMargin]
+        v.addSubview(b)
+    }
+
+    @discardableResult
+    private func cliButton(_ title: String, args: [String], _ frame: NSRect,
+                           destructive: Bool = false, scope: Bool = false,
+                           dynamicScreen: Bool = false, in v: NSView) -> ActionButton {
+        let b = ActionButton(frame: frame)
+        b.title = title
+        b.target = self
+        b.action = #selector(runAction(_:))
+        b.cliArgs = args
+        b.destructive = destructive
+        b.scopeSensitive = scope
+        b.dynamicScreen = dynamicScreen
+        b.bezelStyle = .rounded
+        b.font = .systemFont(ofSize: 11)
+        b.autoresizingMask = [.width, .minYMargin]
+        v.addSubview(b)
+        cliButtons.append(b)
+        return b
+    }
+
+    private func buildActionsView(width W: CGFloat, height H: CGFloat) {
+        let v = actionsView
+        v.frame = NSRect(x: 0, y: 0, width: W, height: H)
+        v.autoresizingMask = [.width, .height]
+        let left: CGFloat = 18, cw = W - 36
+        let bw = (cw - 3 * 8) / 4
+        func rect(_ i: Int, _ y: CGFloat, _ h: CGFloat = 28) -> NSRect {
+            NSRect(x: left + CGFloat(i) * (bw + 8), y: y, width: bw, height: h)
         }
-        w.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+
+        label("install / uninstall 作用范围：", NSRect(x: left, y: H - 134, width: 190, height: 22), in: v)
+        scopePopup = NSPopUpButton(frame: NSRect(x: left + 190, y: H - 134, width: 240, height: 24), pullsDown: false)
+        scopePopup.addItems(withTitles: ["全部（Claude Code + Codex）", "仅 Claude Code", "仅 Codex"])
+        scopePopup.font = .systemFont(ofSize: 11)
+        scopePopup.autoresizingMask = [.width, .minYMargin]
+        v.addSubview(scopePopup)
+
+        label("安装与配置", NSRect(x: left, y: H - 166, width: cw, height: 16), size: 12, color: .labelColor, bold: true, in: v)
+        cliButton("注册 hook", args: ["install"], rect(0, H - 198), scope: true, in: v)
+        cliButton("移除 hook", args: ["uninstall"], rect(1, H - 198), destructive: true, scope: true, in: v)
+        plainButton("重启显示程序", rect(2, H - 198), #selector(restartDisplay), in: v)
+        cliButton("清空状态", args: ["reset"], rect(3, H - 198), destructive: true, in: v)
+
+        label("状态与查看", NSRect(x: left, y: H - 232, width: cw, height: 16), size: 12, color: .labelColor, bold: true, in: v)
+        cliButton("会话状态", args: ["status"], rect(0, H - 264), in: v)
+        cliButton("资源占用", args: ["stat"], rect(1, H - 264), in: v)
+        cliButton("诊断报告", args: ["doctor"], rect(2, H - 264), in: v)
+        cliButton("屏幕几何", args: ["screens"], rect(3, H - 264), in: v)
+        cliButton("屏幕列表", args: ["display"], rect(0, H - 300), in: v)
+        cliButton("屏幕列表 JSON", args: ["display", "--json"], rect(1, H - 300), in: v)
+        cliButton("命令帮助", args: ["help"], rect(2, H - 300), in: v)
+        plainButton("打开诊断页", rect(3, H - 300), #selector(showDiagnosticsTab), in: v)
+
+        label("显示屏幕（等价 AgentNotch display <名称>）", NSRect(x: left, y: H - 334, width: cw, height: 16), size: 12, color: .labelColor, bold: true, in: v)
+        screenPopup = NSPopUpButton(frame: NSRect(x: left, y: H - 366, width: 330, height: 26), pullsDown: false)
+        screenPopup.font = .systemFont(ofSize: 11)
+        screenPopup.autoresizingMask = [.width, .minYMargin]
+        v.addSubview(screenPopup)
+        applyScreenButton = cliButton("应用到所选屏幕", args: ["display"], rect(2, H - 366, 26), dynamicScreen: true, in: v)
+        cliButton("跟随主屏（自动）", args: ["display", "auto"], rect(3, H - 366, 26), in: v)
+
+        label("其他", NSRect(x: left, y: H - 400, width: cw, height: 16), size: 12, color: .labelColor, bold: true, in: v)
+        plainButton("打开状态目录", rect(0, H - 432), #selector(openStateDir), in: v)
+        plainButton("复制 /hooks 指引", rect(1, H - 432), #selector(copyGuide), in: v)
+        plainButton("复制诊断报告", rect(2, H - 432), #selector(copyReport), in: v)
+        plainButton("hook 事件说明", rect(3, H - 432), #selector(hookInfo), in: v)
+
+        statusLabel = label("输出（与命令行一致）", NSRect(x: left, y: H - 458, width: 320, height: 20), in: v)
+        plainButton("复制输出", NSRect(x: W - 18 - 168, y: H - 462, width: 80, height: 22), #selector(copyOutput), in: v)
+        plainButton("清空输出", NSRect(x: W - 18 - 80, y: H - 462, width: 80, height: 22), #selector(clearOutput), in: v)
+        let outScroll = NSScrollView(frame: NSRect(x: left, y: 56, width: cw, height: H - 524))
+        outScroll.hasVerticalScroller = true
+        outScroll.borderType = .bezelBorder
+        outScroll.autoresizingMask = [.width, .height]
+        outputView = NSTextView(frame: NSRect(x: 0, y: 0, width: outScroll.contentSize.width, height: outScroll.contentSize.height))
+        outputView.isEditable = false
+        outputView.isSelectable = true
+        outputView.isRichText = false
+        outputView.font = NSFont.userFixedPitchFont(ofSize: 11) ?? NSFont.systemFont(ofSize: 11)
+        outputView.textColor = .labelColor
+        outputView.backgroundColor = .textBackgroundColor
+        outputView.isVerticallyResizable = true
+        outputView.isHorizontallyResizable = false
+        outputView.autoresizingMask = [.width]
+        outputView.textContainer?.containerSize = NSSize(width: outScroll.contentSize.width, height: .greatestFiniteMagnitude)
+        outputView.textContainer?.widthTracksTextView = true
+        outScroll.documentView = outputView
+        v.addSubview(outScroll)
+        label("每个按钮等价于一条 AgentNotch 命令，输出与终端一致；hook 命令由编辑器通过标准输入调用，不在界面里执行。",
+              NSRect(x: left, y: 26, width: cw, height: 16), in: v)
+        refreshScreenPopup()
+    }
+
+    private func refreshScreenPopup() {
+        guard let popup = screenPopup else { return }
+        let names = notchedScreens().map { $0.localizedName }
+        let prev = popup.titleOfSelectedItem
+        popup.removeAllItems()
+        popup.addItems(withTitles: names.isEmpty ? ["（没有带刘海的屏幕）"] : names)
+        if let cur = targetNotchedScreen()?.localizedName, names.contains(cur) { popup.selectItem(withTitle: cur) }
+        else if let prev, names.contains(prev) { popup.selectItem(withTitle: prev) }
+        applyScreenButton?.isEnabled = !names.isEmpty
     }
 
     func refresh() {
@@ -1786,7 +1964,101 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
             first.title = bothEmpty ? "注册 hook（开始使用）" : "重新注册 hook"
             first.keyEquivalent = "\r"
         }
+        refreshScreenPopup()
     }
+
+    // MARK: 操作页里的命令执行
+
+    @objc func runAction(_ sender: ActionButton) {
+        var args = sender.cliArgs
+        if sender.scopeSensitive {
+            switch scopePopup.indexOfSelectedItem {
+            case 1: args.append("claude")
+            case 2: args.append("codex")
+            default: break
+            }
+        }
+        if sender.dynamicScreen {
+            let name = screenPopup.titleOfSelectedItem ?? ""
+            guard !name.isEmpty, !name.hasPrefix("（") else {
+                appendOutput("\n没有可选的带刘海屏幕，无法设置。\n")
+                return
+            }
+            args.append(name)
+        }
+        if sender.destructive {
+            let what = args[0] == "reset" ? "清空所有会话状态" : "移除 \(scopePopup.titleOfSelectedItem ?? "全部")的 hook，并删除状态目录"
+            let alert = NSAlert()
+            alert.messageText = "确认执行 \(args.joined(separator: " "))？"
+            alert.informativeText = "这会\(what)，操作前会备份配置文件。"
+            alert.addButton(withTitle: "执行")
+            alert.addButton(withTitle: "取消")
+            guard let w = window else { return }
+            alert.beginSheetModal(for: w) { [weak self] r in
+                if r == .alertFirstButtonReturn { self?.executeCLI(args) }
+            }
+            return
+        }
+        executeCLI(args)
+    }
+
+    /// 通过统一的命令行分发放执行，输出原样显示在窗口里（stat 采样 5 秒，放后台避免卡界面）
+    private func executeCLI(_ args: [String]) {
+        guard !busy else { return }
+        let shown = args.map { $0.range(of: "^[A-Za-z0-9_./-]+$", options: .regularExpression) != nil ? $0 : shellQuote($0) }
+        appendOutput("\n$ AgentNotch " + shown.joined(separator: " ") + "\n")
+        setBusy(true)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let (rc, out) = captureCLIOutput { runCLICommand(args) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.appendOutput(out.isEmpty ? "(无输出)\n" : out)
+                if rc != 0 { self.appendOutput("⚠️ 退出码 \(rc)\n") }
+                self.setBusy(false)
+                self.refresh()
+            }
+        }
+    }
+
+    private func setBusy(_ v: Bool) {
+        busy = v
+        statusLabel.stringValue = v ? "执行中…（stat 约需 5 秒）" : "输出（与命令行一致）"
+        for b in cliButtons { b.isEnabled = !v }
+        applyScreenButton?.isEnabled = !v && !notchedScreens().isEmpty
+    }
+
+    private func appendOutput(_ s: String) {
+        guard let tv = outputView else { return }
+        let a = NSAttributedString(string: s, attributes: [
+            .font: NSFont.userFixedPitchFont(ofSize: 11) ?? NSFont.systemFont(ofSize: 11),
+            .foregroundColor: NSColor.labelColor
+        ])
+        tv.textStorage?.append(a)
+        tv.scrollToEndOfDocument(nil)
+    }
+
+    @objc func showDiagnosticsTab() { tabs.selectedSegment = 0; applyTab() }
+    @objc func showOperationsTab() { tabs.selectedSegment = 1; applyTab() }
+
+    // MARK: 内部测试（--test-ui）：模拟点一次「命令帮助」，验证按钮到输出区的整条链路
+    func testClickHelp() {
+        tabs.selectedSegment = 1; applyTab()
+        if let b = cliButtons.first(where: { $0.cliArgs == ["help"] }) { runAction(b) }
+    }
+    func testOutput() -> String { outputView?.string ?? "" }
+    func testOK() -> Bool { !busy && testOutput().contains("AgentNotch") }
+
+    @objc func hookInfo() {
+        appendOutput("\n$ AgentNotch hook <claude|codex>\n由 Claude Code / Codex 的 hook 调用，从标准输入读取事件 JSON 并更新状态，不能在界面里手动执行。\n")
+    }
+
+    @objc func copyOutput() {
+        guard let t = outputView?.string, !t.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(t, forType: .string)
+    }
+
+    @objc func clearOutput() { outputView?.string = "" }
 
     /// 屏幕单选：tag >= 0 选对应屏幕；tag == -1 表示跟随主屏（删除偏好）
     @objc func pickScreen(_ sender: NSButton) {
@@ -1801,21 +2073,26 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
         for b in buttons where b.action == #selector(pickScreen(_:)) {
             b.state = b.tag == sender.tag ? .on : .off
         }
+        let chosen = sender.tag >= 0 && sender.tag < notched.count ? notched[sender.tag].localizedName : ""
+        appendOutput("\n$ AgentNotch display \(sender.tag < 0 ? "auto" : chosen)\n")
+        appendOutput(sender.tag < 0 ? "已恢复自动选择（带刘海的主屏优先）\n" : "已设置显示屏幕：\(chosen)\n")
         refresh()
     }
 
     @objc func refreshAction() { refresh() }
 
     @objc func reinstall() {
+        appendOutput("\n$ AgentNotch install\n")
         for tool in ["claude", "codex"] {
-            _ = installHooks(tool: tool, specs: tool == "claude" ? claudeHookSpecs : codexHookSpecs)
+            let r = installHooks(tool: tool, specs: tool == "claude" ? claudeHookSpecs : codexHookSpecs)
+            appendOutput(r + "\n")
         }
         // 引导模式下注册完成：提示后把标题改回诊断，避免用户反复点
         if guided {
             let cs = hookStats("claude"), xs = hookStats("codex")
             if (!cs.positions.isEmpty || !xs.positions.isEmpty) {
                 guided = false
-                window?.title = "AgentNotch 诊断"
+                window?.title = "AgentNotch 操作与诊断"
                 hint.stringValue = "已注册 hook。Claude Code 直接可用；Codex 还需在 Codex 里输入 /hooks 信任带 AgentNotch 的条目。"
                 hint.textColor = .labelColor
             }
@@ -1825,10 +2102,12 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
 
     @objc func clearState() {
         for f in sessionFiles() { try? FileManager.default.removeItem(atPath: f) }
+        appendOutput("\n$ AgentNotch reset\n已清空\n")
         refresh()
     }
 
     @objc func restartDisplay() {
+        appendOutput("\n重启显示程序…\n")
         if let pid = displayPid() { kill(pid_t(pid), SIGTERM) }
         try? FileManager.default.removeItem(atPath: PidFile)
         // 重启时不等旧进程，直接拉起一个新的显示程序
@@ -1840,16 +2119,19 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
     @objc func openStateDir() {
         try? FileManager.default.createDirectory(atPath: StateDir, withIntermediateDirectories: true)
         NSWorkspace.shared.open(URL(fileURLWithPath: StateDir))
+        appendOutput("\n已打开 \(StateDir)\n")
     }
 
     @objc func copyReport() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(doctorText(), forType: .string)
+        appendOutput("\n诊断报告已复制到剪贴板\n")
     }
 
     @objc func copyGuide() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString("在 Codex 里输入 /hooks，把带 AgentNotch 的条目设为信任，然后重启 Codex 或 ChatGPT 桌面版。", forType: .string)
+        appendOutput("\n/hooks 指引已复制到剪贴板\n")
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -1860,7 +2142,7 @@ final class DoctorWindowController: NSObject, NSWindowDelegate {
 
 func runDoctorUI() -> Never {
     doctorStandalone = true
-    DoctorWindowController.shared.show()
+    DoctorWindowController.shared.show(diagnostics: true)
     NSApplication.shared.run()
     exit(0)
 }
@@ -1895,11 +2177,122 @@ func runClickTest() -> Int32 {
     return picked == "外屏" ? 0 : 1
 }
 
+/// 内部测试命令（--test-actions）：操作页面必须覆盖 help 里的每条命令，且输出捕获可用
+func runActionsTest() -> Int32 {
+    let cmds = cliActionCommands()
+    let (rc, help) = captureCLIOutput { runHelp() }
+    var ok = rc == 0 && !help.isEmpty
+    var names = Set<String>()
+    for line in help.split(separator: "\n") {
+        let s = line.trimmingCharacters(in: .whitespaces)
+        guard s.hasPrefix("AgentNotch ") else { continue }
+        let first = String(s.dropFirst("AgentNotch ".count).split(separator: " ").first ?? "")
+        if first.range(of: "^[a-z][a-z-]*$", options: .regularExpression) != nil { names.insert(first) }
+    }
+    // hook 由编辑器通过标准输入调用，不在操作页做成按钮；doctor --ui 就是这个窗口本身
+    let covered = Set(cmds.map { $0[0] })
+    let missing = names.subtracting(covered).subtracting(["hook"])
+    print("helpCommands=\(names.sorted()) covered=\(covered.sorted()) missing=\(missing.sorted())")
+    if !missing.isEmpty { ok = false }
+    // 逐条走统一分发；stat 采样 5 秒、uninstall/reset 会改动环境，只验证覆盖，不在这里执行
+    for c in cmds where c[0] != "stat" && c[0] != "uninstall" && c[0] != "reset" {
+        let (r, o) = captureCLIOutput { runCLICommand(c) }
+        if o.isEmpty { print("FAIL \(c) 无输出 rc=\(r)"); ok = false }
+    }
+    let (r2, o2) = captureCLIOutput { runStatus() }
+    print("capture status rc=\(r2) out=\(o2.prefix(40).replacingOccurrences(of: "\n", with: " "))")
+    if o2.isEmpty { ok = false }
+    print(ok ? "ACTIONS OK" : "ACTIONS FAILED")
+    return ok ? 0 : 1
+}
+
+/// 内部测试命令（--test-ui）：打开操作页，模拟点「命令帮助」，等输出回来后报告结果
+func runUITest() -> Never {
+    let c = DoctorWindowController.shared
+    c.show()
+    c.testClickHelp()
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+        print("output=\(c.testOutput().prefix(120))")
+        print(c.testOK() ? "UI OK" : "UI FAILED")
+        exit(c.testOK() ? 0 : 1)
+    }
+    NSApplication.shared.run()
+    exit(1)
+}
+
+// MARK: - 命令行统一分发（终端入口与操作页面共用同一份实现）
+
+/// 操作页面里的每个按钮都对应一条真实的命令行，输出与终端完全一致。
+/// 这里把 stdout 临时接到一个文件上，执行完再读回来；命令行模式不走这条路。
+func captureCLIOutput(_ body: () -> Int32) -> (Int32, String) {
+    let tmp = FileManager.default.temporaryDirectory
+        .appendingPathComponent("agentnotch-cli-\(UUID().uuidString).txt").path
+    guard FileManager.default.createFile(atPath: tmp, contents: nil),
+          let fh = FileHandle(forWritingAtPath: tmp) else { return (body(), "") }
+    fflush(stdout)
+    let saved = dup(STDOUT_FILENO)
+    dup2(fh.fileDescriptor, STDOUT_FILENO)
+    let rc = body()
+    fflush(stdout)
+    dup2(saved, STDOUT_FILENO)
+    close(saved)
+    try? fh.close()
+    let out = (try? String(contentsOfFile: tmp, encoding: .utf8)) ?? ""
+    try? FileManager.default.removeItem(atPath: tmp)
+    return (rc, out)
+}
+
+/// 所有命令行操作的唯一入口，args 不含程序名（例：["install", "claude"]）。
+/// 终端入口 `exit(runCLICommand(...))`；操作页面用 captureCLIOutput 包一层把输出显示到窗口里。
+func runCLICommand(_ args: [String]) -> Int32 {
+    guard let cmd = args.first else { return 0 }
+    switch cmd {
+    case "help", "-h", "--help": return runHelp()
+    case "install":
+        let t = args.count >= 2 ? [args[1]] : ["claude", "codex"]
+        if t.contains(where: { $0 != "claude" && $0 != "codex" }) { print("未知工具：\(args[1])"); return 2 }
+        return runInstall(tools: t)
+    case "uninstall":
+        let t = args.count >= 2 ? [args[1]] : ["claude", "codex"]
+        if t.contains(where: { $0 != "claude" && $0 != "codex" }) { print("未知工具：\(args[1])"); return 2 }
+        return runUninstall(tools: t)
+    case "hook":
+        if args.count >= 2 { return runHook(tool: args[1]) }
+        print("用法: AgentNotch hook <claude|codex>"); return 2
+    case "reset":
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: SessionsDir)) ?? []
+        for f in files where f.hasSuffix(".json") { try? FileManager.default.removeItem(atPath: SessionsDir + "/" + f) }
+        print("已清空")
+        return 0
+    case "status": return runStatus()
+    case "doctor":
+        if args.contains("--ui") { runDoctorUI() }
+        return runDoctorCLI()
+    case "screens": return runScreens()
+    case "display":
+        let rest = Array(args.dropFirst())
+        let json = rest.contains("--json")
+        let target = rest.first { !$0.hasPrefix("--") }
+        return runDisplay(target, json: json)
+    case "stat": return runStat()
+    default:
+        print("未知命令：\(cmd)\n")
+        _ = runHelp()
+        return 2
+    }
+}
+
 // MARK: - 入口
 
 let args = CommandLine.arguments
 if args.count >= 2 && args[1] == "--test-click" {
     exit(runClickTest())
+}
+if args.count >= 2 && args[1] == "--test-actions" {
+    exit(runActionsTest())
+}
+if args.count >= 2 && args[1] == "--test-ui" {
+    runUITest()
 }
 if args.count >= 2 && args[1] == "--selftest" {
     for sc in NSScreen.screens {
@@ -1914,40 +2307,7 @@ if args.count >= 2 && args[1] == "--selftest" {
     exit(0)
 }
 if args.count >= 2 {
-    switch args[1] {
-    case "help", "-h", "--help": exit(runHelp())
-    case "install":
-        let t = args.count >= 3 ? [args[2]] : ["claude", "codex"]
-        if t.contains(where: { $0 != "claude" && $0 != "codex" }) { print("未知工具：\(args[2])"); exit(2) }
-        exit(runInstall(tools: t))
-    case "uninstall":
-        let t = args.count >= 3 ? [args[2]] : ["claude", "codex"]
-        if t.contains(where: { $0 != "claude" && $0 != "codex" }) { print("未知工具：\(args[2])"); exit(2) }
-        exit(runUninstall(tools: t))
-    case "hook":
-        if args.count >= 3 { exit(runHook(tool: args[2])) }
-        print("用法: AgentNotch hook <claude|codex>"); exit(2)
-    case "reset":
-        let files = (try? FileManager.default.contentsOfDirectory(atPath: SessionsDir)) ?? []
-        for f in files where f.hasSuffix(".json") { try? FileManager.default.removeItem(atPath: SessionsDir + "/" + f) }
-        print("已清空")
-        exit(0)
-    case "status": exit(runStatus())
-    case "doctor":
-        if args.contains("--ui") { runDoctorUI() }
-        exit(runDoctorCLI())
-    case "screens": exit(runScreens())
-    case "display":
-        let rest = Array(args.dropFirst(2))
-        let json = rest.contains("--json")
-        let target = rest.first { !$0.hasPrefix("--") }
-        exit(runDisplay(target, json: json))
-    case "stat": exit(runStat())
-    default:
-        print("未知命令：\(args[1])\n")
-        _ = runHelp()
-        exit(2)
-    }
+    exit(runCLICommand(Array(args.dropFirst())))
 }
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
