@@ -80,6 +80,8 @@ check("help", "install" in run("help") and "doctor --ui" in run("--help"))
 check("doctor 能输出诊断报告", "AgentNotch" in run("doctor") and "诊断" in run("doctor"))
 ta = run("--test-actions")
 check("操作页面覆盖全部命令且能捕获输出", "ACTIONS OK" in ta and "missing=[]" in ta, ta.strip().splitlines()[0])
+tm = run("--test-menu")
+check("左键菜单无设置项、右键菜单只有操作与诊断", "MENU OK" in tm and "操作与诊断…" in tm, tm.strip().splitlines()[0])
 check("未知命令返回码 2 并打印帮助", subprocess.run([BIN, "bogus"], env=ENV, capture_output=True, text=True).returncode == 2)
 check("install 遇到损坏的 JSON 不改动", broken_json_untouched())
 

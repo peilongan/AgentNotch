@@ -1097,12 +1097,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         button.imagePosition = .imageLeading
         button.target = self
         button.action = #selector(menuBarTapped)
-        button.toolTip = "AgentNotch"
+        // 左键看会话列表，右键才是「操作与诊断…」入口
+        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        button.toolTip = "AgentNotch（右键：操作与诊断）"
         updateMenuBar()
     }
 
     /// 菜单栏图标旁直接显示「名称 · 状态」：有刘海时内容在刘海两侧，这里只留图标；
-    /// 无刘海时这是唯一的状态展示位置。点击会弹出会话列表，任何模式下都一样。
+    /// 无刘海时这是唯一的状态展示位置。左键弹会话列表，右键弹「操作与诊断…」。
     func updateMenuBar() {
         guard let button = statusBar?.button else { return }
         let sum = view.summary
@@ -1113,14 +1115,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc func menuBarTapped() {
-        guard let item = statusBar, item.button != nil else { return }
-        if view.fallbackMode && view.rows.isEmpty {
-            // 无刘海模式没有任务时，点图标直接进诊断窗口
-            DoctorWindowController.shared.show()
-            return
-        }
+    /// 左键：会话列表（不再直接显示设置入口）；右键：只有「操作与诊断…」一项
+    func menuForMenuBar(right: Bool) -> NSMenu {
         let menu = NSMenu()
+        if right {
+            let doc = NSMenuItem(title: "操作与诊断…", action: #selector(openDoctorFromMenu), keyEquivalent: "")
+            doc.target = self
+            menu.addItem(doc)
+            return menu
+        }
         let sum = view.summary
         menu.addItem(withTitle: sum.names.isEmpty ? "暂无运行中的任务" : "\(sum.names) · \(stateLabel(sum.state))", action: nil, keyEquivalent: "")
         for s in view.rows {
@@ -1130,11 +1133,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             mi.representedObject = s.session
             menu.addItem(mi)
         }
-        if !view.rows.isEmpty { menu.addItem(.separator()) }
-        let doc = NSMenuItem(title: "操作与诊断…", action: #selector(openDoctorFromMenu), keyEquivalent: "")
-        doc.target = self
-        menu.addItem(doc)
-        item.menu = menu
+        return menu
+    }
+
+    @objc func menuBarTapped() {
+        guard let item = statusBar, item.button != nil else { return }
+        let right = NSApp.currentEvent?.type == .rightMouseUp
+        item.menu = menuForMenuBar(right: right)
         item.button?.performClick(nil)
         item.menu = nil
     }
@@ -1599,7 +1604,7 @@ func runHelp() -> Int32 {
       AgentNotch screens                    输出屏幕与刘海尺寸（排查用）
       AgentNotch display [编号|名称|main|auto]  查看/设置显示在哪个带刘海的屏上（多屏用）
 
-    以上命令都可以在「操作」页里点按执行：AgentNotch doctor --ui，或点刘海列表底部的「操作与诊断…」。
+    以上命令都可以在「操作」页里点按执行：AgentNotch doctor --ui，或右键菜单栏图标 / 点刘海列表底部的「操作与诊断…」。
     """)
     return 0
 }
@@ -2225,6 +2230,18 @@ func runActionsTest() -> Int32 {
     return ok ? 0 : 1
 }
 
+/// 内部测试命令（--test-menu）：左键菜单里不能有设置项，右键菜单里必须有
+func runMenuTest() -> Int32 {
+    let d = AppDelegate()
+    d.view = IslandView(frame: .zero)
+    let left = d.menuForMenuBar(right: false), right = d.menuForMenuBar(right: true)
+    let leftTitles = left.items.map { $0.title }, rightTitles = right.items.map { $0.title }
+    let ok = !leftTitles.contains("操作与诊断…") && rightTitles == ["操作与诊断…"]
+    print("left=\(leftTitles) right=\(rightTitles)")
+    print(ok ? "MENU OK" : "MENU FAILED")
+    return ok ? 0 : 1
+}
+
 /// 内部测试命令（--test-ui）：打开操作页，模拟点「命令帮助」，等输出回来后报告结果
 func runUITest() -> Never {
     let c = DoctorWindowController.shared
@@ -2312,6 +2329,9 @@ if args.count >= 2 && args[1] == "--test-click" {
 }
 if args.count >= 2 && args[1] == "--test-actions" {
     exit(runActionsTest())
+}
+if args.count >= 2 && args[1] == "--test-menu" {
+    exit(runMenuTest())
 }
 if args.count >= 2 && args[1] == "--test-ui" {
     runUITest()
